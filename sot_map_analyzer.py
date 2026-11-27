@@ -10,6 +10,8 @@ on the world map as an overlay on the monitor to the left.
   F9         Analyze the map
   Shift+F9   Quit the analyzer
 
+While it runs, its icon sits in the notification area of the taskbar.
+
 As an EXE: on first start the tool installs itself to %LOCALAPPDATA%/SoT-Map-Analyzer,
 creates shortcuts in the Start menu and on the desktop and starts from there.
 
@@ -19,12 +21,14 @@ import os
 import sys
 import json
 import base64
+import csv
 import hashlib
 import time
 import queue
 import threading
 import shutil
 import subprocess
+import tempfile
 import traceback
 import urllib.request
 from urllib.parse import quote
@@ -37,8 +41,10 @@ import numpy as np
 # ----------------------------------------------------------------------------
 HOTKEY_SCAN = "f9"
 HOTKEY_QUIT = "shift+f9"
+HOTKEY_LAST = "ctrl+f9"   # show the last result again (no screenshot, no new scan)
 HOTKEY_TOGGLE = "f10"     # show/hide the overlay with the recent scans
 HOTKEY_SCREEN = "shift+f10"   # move the overlay to the next screen (remembered)
+HOTKEY_LOOK = "ctrl+f10"  # switch to the next look (remembered)
 HISTORY_SIZE = 5          # number of recent scans kept for this session
 SHOW_INTRO = True         # intro on startup
 MONITOR = 0              # game monitor: 0 = automatic (window "Sea of Thieves", else primary monitor), 1/2/3 = fixed
@@ -54,7 +60,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.1.0"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.0"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (inside the EXE)
@@ -81,15 +87,15 @@ EN = {
     "second": "SECOND BEST ISLAND",
     "n_features": "{n} features",
     "frames": "CAPTURES",
-    "footer": "F9 new scan   F10 show/hide   Shift+F9 quit",
+    "footer": "F9 new scan   F10 menu   Shift+F9 quit",
     "world_map": "WORLD MAP",
     "subtitle": "SEA OF THIEVES  //  MAP SCANNER",
     "loading": "LOADING ISLAND DATA",
-    "hotkeys_splash": "F9 = SCAN MAP     SHIFT+F9 = QUIT",
+    "hotkeys_splash": "F9 = SCAN MAP   F10 = MENU   SHIFT+F9 = QUIT",
     "islands_ready": "{n} ISLANDS READY",
     "no_island_data": "NO ISLAND DATA FOUND",
     "ready": "READY",
-    "hotkeys_msg": "F9 = scan map   Shift+F9 = quit",
+    "hotkeys_msg": "F9 = scan map   F10 = menu   Shift+F9 = quit",
     "update_installing": "UPDATE {v} IS BEING INSTALLED",
     "update_restart": "The analyzer will restart in a moment.",
     "error": "ERROR",
@@ -113,6 +119,47 @@ EN = {
     "history": "RECENT SCANS",
     "history_sub": "LAST {n} ISLANDS",
     "history_footer": "F10 close   Shift+F10 screen   F9 new scan",
+    "tray_ready": "ready",
+    "tray_loading": "loading",
+    "menu_history": "Show or hide the menu\tF10",
+    "menu_screen": "Move overlay to next screen\tShift+F10",
+    "menu_notify": "Notifications",
+    "menu_quit": "Quit\tShift+F9",
+    "notify_ready": "Running in the background. Press F9 to scan a map, F10 for the menu.",
+    "notify_quit": "The Map Analyzer has been closed.",
+    "notify_updated": "Updated to {v} and running in the background.",
+    "notify_running": "Already running in the background. F9 = scan map, F10 = menu",
+    "tray_closed": "closed",
+    "menu_uninstall": "Uninstall...",
+    "uninstall_confirm": "Remove SoT Map Analyzer from this PC?\nThe program, its settings and its shortcuts will be deleted.",
+    "uninstall_done": "SoT Map Analyzer has been removed.",
+    "uninstall_failed": "Not everything could be removed. Please delete this folder yourself:\n{path}",
+    "uninstall_busy": "An update is being installed. Please try again in a moment.",
+    "uninstall_source": "Nothing to uninstall: the tool is running from source.",
+    "menu_last": "Show last result\tCtrl+F9",
+    "menu_look": "Look",
+    "menu_sounds": "Sounds",
+    "look_title": "LOOK",
+    "look_hint": "Ctrl+F10 = next look",
+    "status_game": "game",
+    "menu_collect": "Collect screenshots",
+    "menu_collect_open": "Open screenshot folder",
+    "status_collect": "Collecting",
+    "notify_collect": "Collecting screenshots is on.",
+    "notify_collect_full": "Collecting screenshots stopped: 300 images or 1 GB reached.",
+    "notify_collect_error": "Collecting screenshots stopped: the folder could not be written.",
+    "status_auto": "auto",
+    "status_off": "off",
+    "status_on": "on",
+    "status_sound": "Sound",
+    "status_screen": "Screen",
+    "status_look": "Look",
+    "key_quit": "quit",
+    "key_look": "look",
+    "key_screen": "screen",
+    "key_close": "close",
+    "key_last": "last result",
+    "key_scan": "scan",
 }
 STRINGS = dict(EN)
 
@@ -135,18 +182,26 @@ def detect_language():
         return "en"
 
 
+LANGUAGE_CODE = "en"           # language of the texts, written into the collection index
+
+
 def load_language(lang=None):
     """Sets STRINGS to the requested language, missing entries stay English."""
     STRINGS.clear()
     STRINGS.update(EN)
+    global LANGUAGE_CODE
     code = (lang or (detect_language() if LANGUAGE == "auto" else LANGUAGE)).lower()
+    LANGUAGE_CODE = code
     if code == "en":
         return code
     try:
         with open(LANG_FILE, encoding="utf-8") as f:
             table = json.load(f).get(code) or {}
         STRINGS.update({k: v for k, v in table.items() if k in EN and isinstance(v, str)})
+        if not table:
+            LANGUAGE_CODE = "en"                       # unknown language: the texts stay English
     except Exception as e:
+        LANGUAGE_CODE = "en"
         log("Language file not loaded (%s): %s" % (code, e))
     return code
 
@@ -195,6 +250,85 @@ def save_settings(settings, path=None):
         os.replace(tmp, path)
     except Exception as e:
         log("Settings not saved: %s" % e)
+
+
+# --- Collecting screenshots (tray switch, off by default) ---------------------------
+# Each F9 screenshot is also kept as PNG with one line in index.csv. Nothing leaves the PC.
+# The folder is in the user's Pictures, outside the program folder: uninstalling removes the
+# program and its settings, not pictures the user chose to collect.
+COLLECT_FOLDER_NAME = "SoT Map Analyzer"
+COLLECT_MAX_FILES = 300
+COLLECT_MAX_BYTES = 1 << 30
+COLLECT_FIELDS = ["time", "file", "island", "result", "width", "height", "language"]
+
+
+def known_folder(guid_text):
+    """A Windows known folder (SHGetKnownFolderPath), or None."""
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes as w
+        guid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(guid_text).bytes_le)
+        path = ctypes.c_wchar_p()
+        sh = ctypes.WinDLL("shell32")
+        sh.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, w.DWORD, w.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)]
+        try:
+            if sh.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path)) != 0:
+                return None
+            return path.value
+        finally:
+            if path:
+                ctypes.windll.ole32.CoTaskMemFree(path)
+    except Exception:
+        return None
+
+
+def collect_dir():
+    """Pictures\\SoT Map Analyzer (Pictures as Windows knows it, also when moved to OneDrive)."""
+    pictures = known_folder("33E28130-4E1E-4676-835A-98395C3BC3BB") or os.path.join(os.path.expanduser("~"), "Pictures")
+    return os.path.join(pictures, COLLECT_FOLDER_NAME)
+
+
+def collect_usage(folder):
+    """(number of collected PNGs, their total size in bytes)."""
+    n = size = 0
+    try:
+        for name in os.listdir(folder):
+            if name.lower().endswith(".png"):
+                n += 1
+                size += os.path.getsize(os.path.join(folder, name))
+    except OSError:
+        pass
+    return n, size
+
+
+def collect_shot(img, res, sure, folder=None, when=None):
+    """Keeps one screenshot. Returns "ok", "full" (written, limit now reached, or no room left)
+    or raises on a write error. The caller switches collecting off for anything but "ok"."""
+    folder = folder or collect_dir()
+    os.makedirs(folder, exist_ok=True)
+    n, size = collect_usage(folder)
+    if n >= COLLECT_MAX_FILES or size >= COLLECT_MAX_BYTES:
+        return "full"
+    when = when or time.time()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(when)) + "-%03d" % int((when % 1) * 1000)
+    name = "scan-%s.png" % stamp
+    ok, data = cv2.imencode(".png", img)
+    if not ok:
+        raise IOError("PNG encoding failed")
+    data.tofile(os.path.join(folder, name))
+    island = res[0][1] if res and res[0][0] >= 8 else ""
+    result = "sure" if sure and island else ("unsure" if island else "none")
+    index = os.path.join(folder, "index.csv")
+    new = not os.path.exists(index)
+    with open(index, "a", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(COLLECT_FIELDS)
+        w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when)), name, island, result,
+                    img.shape[1], img.shape[0], LANGUAGE_CODE])
+    n, size = n + 1, size + len(data)
+    return "full" if n >= COLLECT_MAX_FILES or size >= COLLECT_MAX_BYTES else "ok"
 WIKI_IMG = "https://seaofthieves.wiki.gg/images/"
 WIKI_ALT = "https://seaofthieves.wiki.gg/wiki/Special:FilePath/"
 RW, RH = 728, 530        # working size of the reference maps
@@ -391,6 +525,7 @@ def download_refs(log=log):
 BG, PANEL, LINE = "#061014", "#0b1c22", "#12343d"
 CYAN, DIM, AMBER, RED, WHITE = "#2ff3e0", "#3d8f8a", "#ffb347", "#ff5c5c", "#e8fffb"
 OW, OH = 560, 372
+MENU_H = 70                  # F10 menu: room for the key bar and the status line below the recent scans
 STRIP_H = 80             # extra height for the recent scans strip below a result
 CELL = 9
 
@@ -403,6 +538,120 @@ def _short(text, n):
 def _ell(k):
     k = max(3, int(k) | 1)
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+
+
+def _tk_leaves_unlayered(window):
+    """True if Tk will never make this window layered: no transparent colour and alpha 1."""
+    try:
+        return not window.attributes("-transparentcolor") and float(window.attributes("-alpha")) >= 1.0
+    except Exception:
+        return False
+
+
+def frame_hwnd(window):
+    """The outer frame window Tk puts around a toplevel once it is on screen, or 0 before that
+    (then the parent of Tk's window is not a top-level window of its own)."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        inner = window.winfo_id()
+        parent = u.GetParent(inner)
+        if not parent or u.GetWindowLongW(parent, -16) & 0x40000000:          # WS_CHILD
+            return 0
+        return parent
+    except Exception:
+        return 0
+
+
+def no_focus(window):
+    """The window never takes focus from the game and lets clicks through
+    (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        hwnd = frame_hwnd(window)
+        if not hwnd:
+            # not on screen yet: Tk has not created the outer frame. The styles must never go to Tk's
+            # inner child window: Windows never draws a layered child without attributes, and the
+            # intro stayed invisible (only its empty frame was "visible"). Callers repeat this later.
+            return
+        ex = u.GetWindowLongW(hwnd, -20)
+        u.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20 | 0x08000000 | 0x80)
+        if not ex & 0x80000 and _tk_leaves_unlayered(window):
+            # Windows does not draw a layered window without attributes. Tk layers a window itself
+            # when it has a transparent colour or alpha below 1 (and setting attributes before Tk
+            # does breaks the colour key of shaped intros), so only the others get full opacity here.
+            u.SetLayeredWindowAttributes(hwnd, 0, 255, 0x2)                 # LWA_ALPHA
+    except Exception:
+        pass
+
+
+def window_report(window):
+    """Short state of a Tk window as Windows sees it, for the log (why an intro was not seen)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        inner = window.winfo_id()
+        hwnd = frame_hwnd(window) or inner
+        r = wintypes.RECT()
+        u.GetWindowRect(hwnd, ctypes.byref(r))
+        ex = u.GetWindowLongW(hwnd, -20)
+        key, alpha, flags = wintypes.DWORD(), ctypes.c_ubyte(), wintypes.DWORD()
+        layered = u.GetLayeredWindowAttributes(hwnd, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(flags))
+        cloaked = ctypes.c_int(0)
+        try:
+            ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)   # DWMWA_CLOAKED
+        except Exception:
+            pass
+        on_screen = bool(u.MonitorFromWindow(hwnd, 0))                               # MONITOR_DEFAULTTONULL
+        inner_ex = u.GetWindowLongW(inner, -20) if inner != hwnd else 0
+        inner_drawn = not inner_ex & 0x80000 or bool(
+            u.GetLayeredWindowAttributes(inner, ctypes.byref(wintypes.DWORD()), ctypes.byref(ctypes.c_ubyte()),
+                                         ctypes.byref(wintypes.DWORD())))
+        fg, pid, cls = foreground_info()
+        fr = wintypes.RECT()
+        if fg:
+            u.GetWindowRect(fg, ctypes.byref(fr))
+        return ("visible=%d iconic=%d on_screen=%d rect=%d,%d,%d,%d ex=0x%x attributes=%s alpha=%d cloaked=%d "
+                "inner_ex=0x%x inner_drawn=%d front=%s%s %d,%d,%d,%d" % (
+                    bool(u.IsWindowVisible(hwnd)), bool(u.IsIconic(hwnd)), on_screen, r.left, r.top, r.right,
+                    r.bottom, ex, ("key" if flags.value & 1 else "") + ("alpha" if flags.value & 2 else "")
+                    if layered else "none", alpha.value, cloaked.value, inner_ex, inner_drawn, cls or "-",
+                    " (own)" if pid == os.getpid() else "", fr.left, fr.top, fr.right, fr.bottom))
+    except Exception as e:
+        return "no window state (%s)" % e
+
+
+def foreground_info():
+    """(window, process id, class name) of the foreground window, or (None, None, "")."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        fg = u.GetForegroundWindow()
+        pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        buf = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(fg, buf, 64)
+        return fg, pid.value, buf.value
+    except Exception:
+        return None, None, ""
+
+
+def give_back_foreground(prev):
+    """If a window of this process has taken the foreground, give it back to prev
+    (Tk activates a window when it is shown for the first time). True if it did."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        fg = u.GetForegroundWindow()
+        pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if fg and prev and fg != prev and pid.value == os.getpid() and u.IsWindow(prev):
+            return bool(u.SetForegroundWindow(prev))
+    except Exception:
+        pass
+    return False
 
 
 class Overlay:
@@ -444,15 +693,7 @@ class Overlay:
             self.place(*self.spot)
 
     def _no_focus(self):
-        # window never takes focus from the game and lets clicks through
-        try:
-            import ctypes
-            u = ctypes.windll.user32
-            hwnd = u.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-            ex = u.GetWindowLongW(hwnd, -20)
-            u.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20 | 0x08000000 | 0x80)
-        except Exception:
-            pass
+        no_focus(self.root)
 
     def hide(self):
         for j in (self.hide_job, self.pulse_job):
@@ -481,7 +722,11 @@ class Overlay:
         c.create_text(OW - 16, 18, anchor="e", text=title, fill=DIM, font=("Consolas", 9))
         c.create_line(12, 32, OW - 12, 32, fill=LINE)
 
-    def show_message(self, head, sub, color=AMBER, ms=None, seconds=OVERLAY_SECONDS):
+    def show_scanning(self):
+        """Classic shows nothing while a scan runs: the result appears when it is ready."""
+
+    def show_message(self, head, sub, color=AMBER, ms=None, seconds=OVERLAY_SECONDS, kind=None):
+        """kind: None, "none", "switch", "ready", "error" or "update" (used by other looks)."""
         self.view = "message"
         self._frame("" if ms is None else "%d ms" % ms, color)
         self.cv.create_text(OW // 2, OH // 2 - 14, text=head, fill=color, font=("Consolas", 18, "bold"))
@@ -577,13 +822,20 @@ class Overlay:
             c.create_text(x + 8, y0 + 38, anchor="w", text=_short(e["name"], 15), fill=WHITE, font=("Consolas", 8))
             c.create_text(x + 8, y0 + 54, anchor="w", text=_short(e["region"], 16), fill=DIM, font=("Consolas", 7))
 
-    def show_history(self, history, seconds=None):
-        """F10 view: the recent scans as a list and as a route on the world map."""
+    def show_history(self, history, seconds=None, menu=None):
+        """F10 view: the recent scans as a list and as a route on the world map.
+        menu = {"keys": [(key, label)] * 6, "status": [(label, value)] * 3, "version": str}: the window
+        grows at the bottom by MENU_H for the key bar and the status line; history may then be empty."""
         c = self.cv
         self.view = "history"
-        self._frame(tr("history"), CYAN)
-        c.create_text(16, 52, anchor="w", text=tr("history_sub", n=len(history[:5])), fill=CYAN,
-                      font=("Consolas", 9, "bold"))
+        self._frame(tr("history"), CYAN, OH + MENU_H if menu else OH)
+        if history:
+            c.create_text(16, 52, anchor="w", text=tr("history_sub", n=len(history[:5])), fill=CYAN,
+                          font=("Consolas", 9, "bold"))
+        else:
+            c.create_text(16, 120, anchor="w", text=tr("no_scan_yet"), fill=AMBER, font=("Consolas", 14, "bold"))
+            c.create_text(16, 148, anchor="nw", text=tr("no_scan_sub"), fill=WHITE, font=("Consolas", 9),
+                          width=260)
         for i, e in enumerate(history[:5]):
             y = 70 + i * 52
             col = CYAN if e["sure"] else AMBER
@@ -621,8 +873,34 @@ class Overlay:
                 c.create_oval(x - 9, y - 9, x + 9, y + 9, outline=col, width=2)
             c.create_oval(x - 6, y - 6, x + 6, y + 6, outline=col, width=1, fill=col if i == 0 else PANEL)
             c.create_text(x, y, text=str(i + 1), fill=BG if i == 0 else col, font=("Consolas", 6, "bold"))
-        c.create_text(16, OH - 16, anchor="w", text=tr("history_footer"), fill=DIM, font=("Consolas", 8))
+        if menu:
+            self._menu(menu)
+        else:
+            c.create_text(16, OH - 16, anchor="w", text=tr("history_footer"), fill=DIM, font=("Consolas", 8))
         self._show(seconds)
+
+    def _menu(self, menu):
+        """Key bar (two rows of three keys) and status line below the recent scans."""
+        c = self.cv
+        y = OH - 32
+        c.create_line(12, y, OW - 12, y, fill=LINE)
+        col = (OW - 32) // 3
+        for i, (key, label) in enumerate(menu["keys"]):
+            x, ky = 16 + (i % 3) * col, y + 20 + (i // 3) * 22
+            c.create_text(x, ky, anchor="w", text=key, fill=CYAN, font=("Consolas", 8, "bold"))
+            room = (col - 12) // 7 - len(key) - 1                 # Consolas 8 pt: at most 7 px per character
+            c.create_text(x + 7 * len(key) + 6, ky, anchor="w", text=_short(label, max(4, room)), fill=WHITE,
+                          font=("Consolas", 8))
+        y2 = OH + MENU_H - 38
+        c.create_line(12, y2, OW - 12, y2, fill=LINE)
+        x = 16
+        for label, value in menu["status"]:
+            t = "%s %s" % (label.upper(), value)
+            c.create_text(x, y2 + 18, anchor="w", text=label.upper(), fill=DIM, font=("Consolas", 8))
+            c.create_text(x + 7 * len(label) + 6, y2 + 18, anchor="w", text=value, fill=CYAN,
+                          font=("Consolas", 8, "bold"))
+            x += 7 * len(t) + 22
+        c.create_text(OW - 16, y2 + 18, anchor="e", text=menu["version"], fill=DIM, font=("Consolas", 8))
 
     def _pulse(self, x, y, t):
         r = 8 + (t % 10)
@@ -639,6 +917,7 @@ class Overlay:
             self.hide_job = None
         self.root.deiconify()
         self.root.attributes("-topmost", True)
+        self._no_focus()                          # the window frame exists once shown
         self.visible = True
         if seconds:
             self.hide_job = self.root.after(int(seconds * 1000), self.hide)
@@ -697,6 +976,104 @@ def pick_overlay_monitor(mons, game, screen="auto"):
 
 
 # ----------------------------------------------------------------------------
+# Hotkeys
+# ----------------------------------------------------------------------------
+class HotkeyWatcher:
+    """Turns the raw key events of keyboard.hook into hotkey actions.
+
+    keyboard.add_hotkey is not used: with trigger_on_release it looks the hotkey up in the set of
+    pressed keys after the released key has already left that set, so it never fires (keyboard 0.13.5),
+    and on press it fires again with every auto-repeat of a held key. Here each hotkey fires once per
+    press, on the press itself; holding the key does nothing more until it is released. The modifiers
+    must match exactly (F9 does not fire while Ctrl or Shift is held, Ctrl+F9 not with Shift as well);
+    other keys held at the same time (sailing with W) do not matter. No key is taken from the game.
+    """
+    STALE = 1.5       # a key "held" this long without an auto-repeat has lost its release event
+    TRUST = 0.5       # a modifier event this recent decides; older or unseen, the system state decides
+    MODIFIERS = ("ctrl", "shift", "alt", "windows")
+
+    def __init__(self, bindings, scan_codes, modifier_down=None, now=time.time):
+        # bindings: {"f9": action, "ctrl+f9": action, ...}
+        # scan_codes(name): the scan codes of a key name ("ctrl" -> left and right Ctrl)
+        # modifier_down(name): True/False from the system (Windows), None if it cannot tell
+        self.now = now
+        self.modifier_down = modifier_down
+        self.mods = {m: set(scan_codes(m)) for m in self.MODIFIERS}
+        self.keys = {}                    # scan code -> main key name
+        self.bindings = {}                # (frozenset of modifiers, main key) -> action
+        for combo, action in bindings.items():
+            parts = combo.split("+")
+            for sc in scan_codes(parts[-1]):
+                self.keys[sc] = parts[-1]
+            self.bindings[(frozenset(parts[:-1]), parts[-1])] = action
+        # (scan code, name) -> time of its last down event; left and right Ctrl share a scan code
+        # and differ only by name, so releasing one must not drop the other
+        self.held = {}
+        self.seen = {}                    # modifier -> time of its last event (down or up)
+
+    def feed(self, down, scan_code, name=None, t=None):
+        """One key event (t: when it happened). Returns the action of the hotkey this press
+        completes, or None."""
+        t = self.now() if t is None else t
+        ident = (scan_code, name)
+        for mod, codes in self.mods.items():
+            if scan_code in codes:
+                self.seen[mod] = t
+        if not down:
+            self.held.pop(ident, None)
+            return None
+        last = self.held.get(ident)
+        self.held[ident] = t
+        key = self.keys.get(scan_code)
+        if key is None or (last is not None and t - last < self.STALE):
+            return None                   # not one of ours, or auto-repeat of a held key
+        mods = set()
+        for mod, codes in self.mods.items():
+            tracked = any(sc in codes for sc, _ in self.held)
+            if self.modifier_down is not None and t - self.seen.get(mod, -1e9) > self.TRUST:
+                # no recent event: a release may have been lost (lock screen), or the key was
+                # already held when the hotkeys were registered; ask the system
+                state = self.modifier_down(mod)
+                if state is not None:
+                    if not state:
+                        for k in [k for k in self.held if k[0] in codes]:
+                            del self.held[k]
+                    tracked = bool(state)
+            if tracked:
+                mods.add(mod)
+        return self.bindings.get((frozenset(mods), key))
+
+
+def key_scan_codes(keyboard):
+    """scan_codes(name) for HotkeyWatcher from the keyboard library, both sides of a modifier."""
+    names = {"ctrl": ("ctrl", "left ctrl", "right ctrl"),
+             "shift": ("shift", "left shift", "right shift"),
+             "alt": ("alt", "left alt", "right alt", "alt gr"),
+             "windows": ("left windows", "right windows", "windows")}
+
+    def scan_codes(name):
+        out = set()
+        for n in names.get(name, (name,)):
+            try:
+                out.update(keyboard.key_to_scan_codes(n, False))
+            except Exception:
+                pass
+        return out
+    return scan_codes
+
+
+def modifier_down(name):
+    """Whether Windows reports the modifier as down (GetAsyncKeyState); None elsewhere."""
+    vks = {"ctrl": (0x11,), "shift": (0x10,), "alt": (0x12,), "windows": (0x5B, 0x5C)}[name]
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        return any(u.GetAsyncKeyState(vk) & 0x8000 for vk in vks)
+    except Exception:
+        return None
+
+
+# ----------------------------------------------------------------------------
 # Intro
 # ----------------------------------------------------------------------------
 class Splash:
@@ -719,6 +1096,7 @@ class Splash:
         x = mon["left"] + (mon["width"] - self.W) // 2
         y = mon["top"] + (mon["height"] - self.H) // 2
         w.geometry("%dx%d+%d+%d" % (self.W, self.H, x, y))
+        no_focus(w)
         self.cv = tk.Canvas(w, width=self.W, height=self.H, bg=BG, highlightthickness=0)
         self.cv.pack()
         self.on_done = on_done
@@ -743,6 +1121,8 @@ class Splash:
     def tick(self):
         t = self.t
         c = self.cv
+        if t < 30:
+            no_focus(self.win)                    # the real window frame only exists once the intro is shown
         m = self.math
         W, H = self.W, self.H
         c.delete("all")
@@ -845,6 +1225,352 @@ class Splash:
 
 
 # ----------------------------------------------------------------------------
+# Looks: Classic (the classes above) and the looks in the skins package
+# ----------------------------------------------------------------------------
+class SoundGate:
+    """The `sound` object all look classes share. It forwards play() to the Sound of the
+    active look while sounds are switched on. Classic has no Sound and stays silent."""
+
+    def __init__(self, on=False):
+        self.on = on
+        self.target = None
+        self.silent = False       # True while a view is rebuilt: no sound for that
+        self.swap = {}            # name -> name, e.g. a result shown again plays "open"
+
+    def __bool__(self):
+        return True
+
+    def play(self, name):
+        if not self.on or self.silent or self.target is None:
+            return
+        try:
+            self.target.play(self.swap.get(name, name))
+        except Exception as e:
+            log("Sound %s not played: %s" % (name, e))
+
+
+def look_window_class(tk, app):
+    """A look creates its overlay window with tk.Tk(). Here that is a Toplevel of the one
+    hidden app root, so a look can be replaced while the program runs. The window
+    remembers its pending after() jobs and cancels them when it is thrown away, so that
+    no callback fires into destroyed widgets."""
+
+    class LookWindow(tk.Toplevel):
+        def __init__(self, *a, **kw):
+            tk.Toplevel.__init__(self, app)
+            self._jobs = set()
+
+        def after(self, ms, func=None, *args):
+            if func is None:
+                return tk.Toplevel.after(self, ms)
+            box = []
+
+            def run(*a):
+                if box:
+                    self._jobs.discard(box[0])
+                return func(*a)
+            job = tk.Toplevel.after(self, ms, run, *args)
+            box.append(job)
+            self._jobs.add(job)
+            return job
+
+        def after_cancel(self, job):
+            self._jobs.discard(job)
+            tk.Toplevel.after_cancel(self, job)
+
+        def dispose(self):
+            for job in list(self._jobs):
+                try:
+                    tk.Toplevel.after_cancel(self, job)
+                except Exception:
+                    pass
+            self._jobs.clear()
+            try:
+                self.destroy()
+            except Exception:
+                pass
+
+    return LookWindow
+
+
+class LookTk(object):
+    """The tkinter module as a look sees it: Tk() gives a LookWindow, the rest is tkinter."""
+
+    def __init__(self, tk, window_class):
+        self._tk = tk
+        self.Tk = window_class
+
+    def __getattr__(self, name):
+        return getattr(self._tk, name)
+
+
+class _ThisModule(object):
+    """This module as the `sma` argument of a look, also when it was loaded without being
+    registered in sys.modules. Reads the current module globals."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
+class Looks:
+    """What main() talks to instead of a bare Overlay: the overlay of the active look.
+    It switches looks without a restart. If a look fails while it is built or used, the
+    program logs it and uses Classic for the rest of the session."""
+
+    def __init__(self, tk, app, key, gate, mon, volume=35):
+        import skins
+        self.skins = skins
+        self.app, self.gate, self.volume = app, gate, volume
+        self.tk = tk
+        self.look_tk = LookTk(tk, look_window_class(tk, app))
+        self.classes = {}             # key -> (Overlay, Splash, Sound)
+        self.sounds = {}              # key -> Sound instance (only while sounds are on)
+        self.failed = set()
+        self.ov = None
+        self.key = skins.FALLBACK
+        self.spot = (mon, "r")
+        self.last = None              # last show_* call that can be shown again: (name, args, kwargs)
+        self.intro = None             # running Splash and its end callback
+        if key not in skins.KEYS:
+            log("Unknown look %r, using %s" % (key, skins.title(skins.FALLBACK)))
+            key = skins.FALLBACK
+        self._build(key)
+
+    # --- state main() reads ---------------------------------------------------
+    @property
+    def visible(self):
+        return bool(getattr(self.ov, "visible", False))
+
+    @property
+    def view(self):
+        return getattr(self.ov, "view", None)
+
+    @property
+    def root(self):
+        return self.ov.root
+
+    # --- building and replacing ------------------------------------------------
+    def _load(self, key):
+        if key not in self.classes:
+            classes = self.skins.load(key, _ThisModule())
+            for c in classes[:2]:
+                c.sound = self.gate
+            self.classes[key] = classes
+        return self.classes[key]
+
+    def _build(self, key):
+        try:
+            Ov = self._load(key)[0]
+            ov = Ov(self.look_tk, self.spot[0])
+            ov.place(*self.spot)
+        except Exception:
+            if key == self.skins.FALLBACK:
+                raise
+            log("Look %s failed while starting, using %s for this session:\n%s"
+                % (key, self.skins.title(self.skins.FALLBACK), traceback.format_exc()))
+            self.failed.add(key)
+            return self._build(self.skins.FALLBACK)
+        self.ov, self.key = ov, key
+        self._attach_sound()
+        log("Look: %s" % key)
+        return key
+
+    def _attach_sound(self):
+        self.gate.target = None
+        if not self.gate.on or self.key not in self.classes:
+            return
+        Snd = self.classes[self.key][2]
+        if Snd is None:
+            return
+        if self.key not in self.sounds:
+            try:
+                self.sounds[self.key] = Snd({"sound": True, "volume": self.volume}, log)
+            except Exception:
+                log("Sounds of look %s not available:\n%s" % (self.key, traceback.format_exc()))
+                self.sounds[self.key] = None
+        self.gate.target = self.sounds[self.key]
+
+    def set_sounds(self, on):
+        self.gate.on = bool(on)
+        self._attach_sound()
+
+    def _replace(self, key, replay):
+        visible, last, old = self.visible, self.last, self.ov
+        self.gate.silent = True
+        try:
+            old.hide()
+        except Exception:
+            pass
+        finally:
+            self.gate.silent = False
+        root = getattr(old, "root", None)
+        if hasattr(root, "dispose"):
+            root.dispose()
+        elif root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        active = self._build(key)
+        if replay and visible and last:
+            self.replay(last)
+        return active
+
+    def switch(self, key):
+        """Builds the look `key` (unknown keys give the fallback, Classic). Returns the active key."""
+        if key not in self.skins.KEYS:
+            log("Unknown look %r, using %s" % (key, self.skins.title(self.skins.FALLBACK)))
+            key = self.skins.FALLBACK
+        self.failed.discard(key)                 # chosen again: give it another try
+        return self._replace(key, replay=False)
+
+    def fail(self, where):
+        """The active look raised an exception: Classic for the rest of the session."""
+        if self.key == self.skins.FALLBACK:
+            return False
+        log("Look %s failed (%s), using %s for this session" % (self.key, where, self.skins.title(self.skins.FALLBACK)))
+        self.failed.add(self.key)
+        self.end_intro()
+        self._replace(self.skins.FALLBACK, replay=True)
+        return True
+
+    def replay(self, last):
+        """Shows a recorded view again, without its sound."""
+        name, a, kw = last
+        self.gate.silent = True
+        try:
+            self._call(name, *a, **kw)
+        finally:
+            self.gate.silent = False
+
+    # --- the overlay interface ---------------------------------------------------
+    def _call(self, name, *a, **kw):
+        if name in ("show_message", "show_result", "show_history"):
+            self.last = (name, a, kw)
+        try:
+            return getattr(self.ov, name)(*a, **kw)
+        except Exception:
+            log(traceback.format_exc())
+            if not self.fail(name):
+                raise
+            return getattr(self.ov, name)(*a, **kw)
+
+    def place(self, mon, side="r"):
+        self.spot = (mon, side)
+        return self._call("place", mon, side)
+
+    def hide(self):
+        return self._call("hide")
+
+    def show_scanning(self):
+        return self._call("show_scanning")
+
+    def show_message(self, *a, **kw):
+        return self._call("show_message", *a, **kw)
+
+    def show_result(self, *a, **kw):
+        return self._call("show_result", *a, **kw)
+
+    def show_history(self, *a, **kw):
+        return self._call("show_history", *a, **kw)
+
+    def dispose(self):
+        self.gate.silent = True
+        try:
+            self.ov.hide()
+        except Exception:
+            pass
+        root = getattr(self.ov, "root", None)
+        if hasattr(root, "dispose"):
+            root.dispose()
+
+    # --- intro -------------------------------------------------------------------
+    def start_intro(self, mon, on_done):
+        """Starts the intro of the active look. False if it could not start (no intro then)."""
+        key, t0 = self.key, time.monotonic()
+
+        def done():
+            if self.intro is not None:
+                self.intro = None
+                log("Intro: finished (%s, %.1f s)" % (key, time.monotonic() - t0))
+                on_done()
+        try:
+            Splash = self.classes[self.key][1]
+            self.intro = (None, done)
+            self.intro = (Splash(self.tk, self.app, mon, done), done)
+            log("Intro: started (%s)" % key)
+            # a look may set the window styles before Windows has created the outer frame;
+            # repeat them during the first frames so every intro lets clicks through and never activates
+            for ms in (0, 30, 100, 250, 600):
+                self.app.after(ms, self._intro_no_focus, self.intro[0])
+            # what Windows makes of the intro window, so that a start without a visible intro has a reason
+            for ms in (400, 1500):
+                self.app.after(ms, self._intro_report, self.intro[0], ms)
+            return True
+        except Exception:
+            log("Intro of look %s failed:\n%s" % (self.key, traceback.format_exc()))
+            log("Intro: not shown (%s, error above)" % key)
+            self.intro = None
+            return False
+
+    def _intro_report(self, splash, ms):
+        win = getattr(splash, "win", None)
+        try:
+            if win is None or not win.winfo_exists():
+                log("Intro window after %d ms: already closed" % ms)
+                return
+        except Exception:
+            return
+        log("Intro window after %d ms: %s" % (ms, window_report(win)))
+
+    def _intro_no_focus(self, splash):
+        win = getattr(splash, "win", None)
+        try:
+            if win is not None and win.winfo_exists():
+                no_focus(win)
+        except Exception:
+            pass
+
+    def intro_running(self):
+        return self.intro is not None
+
+    def finish_intro(self, status):
+        if self.intro is None:
+            return
+        try:
+            self.intro[0].finish_loading(status)
+        except Exception:
+            log(traceback.format_exc())
+            self.fail("intro")
+
+    def end_intro(self):
+        """Closes a running intro at once (after an error)."""
+        if self.intro is None:
+            return
+        splash, done = self.intro
+        try:
+            splash.win.destroy()
+        except Exception:
+            pass
+        done()
+
+    def on_tk_error(self, exc, value, tb):
+        """Tk callbacks (animation frames) that raise land here instead of on stderr. If the
+        error comes from a look, the program continues with Classic."""
+        log("".join(traceback.format_exception(exc, value, tb)))
+        mods = []
+        t = tb
+        while t is not None:
+            mods.append(t.tb_frame.f_globals.get("__name__", ""))
+            t = t.tb_next
+        if "skins." + self.key in mods:          # an old, replaced look does not count
+            self.app.after(0, self.fail, "animation")
+
+
+# ----------------------------------------------------------------------------
 # Installation (EXE only) and single instance
 # ----------------------------------------------------------------------------
 def message_box(text, title="SoT Map Analyzer", error=False):
@@ -894,6 +1620,18 @@ def claim_single_instance():
         pass
 
 
+def release_single_instance():
+    """Frees the single instance mutex early, so a new start works while the icon still says goodbye."""
+    h = globals().get("_MUTEX")
+    globals()["_MUTEX"] = None
+    if h:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            pass
+
+
 def make_shortcut(lnk, target):
     ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('%s');"
           "$s.TargetPath='%s';$s.WorkingDirectory='%s';$s.IconLocation='%s,0';"
@@ -916,6 +1654,28 @@ def desktop_dir():
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
+NOTICES = "THIRD-PARTY-NOTICES.txt"
+
+
+def place_notices():
+    """Puts the licenses of the bundled third-party software next to the installed EXE
+    (also after an update, which only replaces the EXE). Errors only go to the log."""
+    try:
+        with open(os.path.join(RES_DIR, NOTICES), "rb") as f:
+            data = f.read()
+        dest = os.path.join(INSTALL_DIR, NOTICES)
+        if os.path.isfile(dest):
+            with open(dest, "rb") as f:
+                if f.read() == data:
+                    return
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+    except Exception as e:
+        log("Placing %s failed: %s" % (NOTICES, e))
+
+
 def install_if_needed():
     """If the EXE is started from e.g. the downloads folder: copy it to %LOCALAPPDATA%,
     create shortcuts, start from there. Returns True if this process should exit."""
@@ -924,6 +1684,7 @@ def install_if_needed():
     here = os.path.normcase(os.path.abspath(sys.executable))
     target = os.path.join(INSTALL_DIR, APP_NAME + ".exe")
     if here == os.path.normcase(os.path.abspath(target)):
+        place_notices()
         return False
     if already_running():
         message_box(tr("msg_running_install"))
@@ -934,6 +1695,7 @@ def install_if_needed():
     except Exception as e:
         message_box(tr("msg_install_failed", e=e), error=True)
         return True
+    place_notices()
     for lnk in (os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs",
                              "SoT Map Analyzer.lnk"),
                 os.path.join(desktop_dir(), "SoT Map Analyzer.lnk")):
@@ -1129,6 +1891,575 @@ def launch_swap():
 
 
 # ----------------------------------------------------------------------------
+# Icon in the notification area (Windows API through ctypes, no extra package)
+# ----------------------------------------------------------------------------
+TRAY_CLASS = "SoTMapAnalyzerTray"
+WM_TRAY = 0x8000 + 1          # WM_APP + 1: mouse and keyboard events of the icon
+WM_TRAY_SYNC = 0x8000 + 2     # main thread -> tray thread: apply tooltip and notifications
+WM_TRAY_RUNNING = 0x8000 + 3  # a second start asks the running instance to say it is running
+WM_TRAY_QUIT = 0x8000 + 4     # quit at once, without notification (uninstall, setup)
+TRAY_HISTORY, TRAY_SCREEN, TRAY_NOTIFY, TRAY_QUIT, TRAY_UNINSTALL = 1001, 1002, 1003, 1004, 1005
+TRAY_LAST, TRAY_SOUNDS, TRAY_COLLECT, TRAY_COLLECT_OPEN = 1006, 1007, 1008, 1009
+TRAY_LOOK = 1100              # 1100 + position in skins.LOOKS
+TRAY_EVENTS = {TRAY_HISTORY: ("toggle",), TRAY_SCREEN: ("screen",), TRAY_NOTIFY: ("notify",),
+               TRAY_QUIT: ("quit", "menu"), TRAY_UNINSTALL: ("uninstall",), TRAY_LAST: ("last",),
+               TRAY_SOUNDS: ("sounds",), TRAY_COLLECT: ("collect",), TRAY_COLLECT_OPEN: ("collect_open",)}
+
+
+class _Api(object):
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _tray_api():
+    """Own WinDLL instances with argtypes, so ctypes.windll used elsewhere stays untouched."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("uFlags", w.UINT),
+                    ("uCallbackMessage", w.UINT), ("hIcon", w.HICON), ("szTip", w.WCHAR * 128),
+                    ("dwState", w.DWORD), ("dwStateMask", w.DWORD), ("szInfo", w.WCHAR * 256),
+                    ("uVersion", w.UINT), ("szInfoTitle", w.WCHAR * 64), ("dwInfoFlags", w.DWORD),
+                    ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", w.HICON)]
+
+    WNDPROC = ctypes.WINFUNCTYPE(w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [("cbSize", w.UINT), ("style", w.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE), ("hIcon", w.HICON),
+                    ("hCursor", w.HANDLE), ("hbrBackground", w.HBRUSH), ("lpszMenuName", w.LPCWSTR),
+                    ("lpszClassName", w.LPCWSTR), ("hIconSm", w.HICON)]
+
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    sh = ctypes.WinDLL("shell32", use_last_error=True)
+    sig = {
+        (k, "GetModuleHandleW"): (w.HMODULE, [w.LPCWSTR]),
+        (u, "RegisterClassExW"): (w.ATOM, [ctypes.POINTER(WNDCLASSEXW)]),
+        (u, "CreateWindowExW"): (w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]),
+        (u, "DefWindowProcW"): (w.LPARAM, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+        (u, "DestroyWindow"): (w.BOOL, [w.HWND]),
+        (u, "GetMessageW"): (w.BOOL, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
+        (u, "TranslateMessage"): (w.BOOL, [ctypes.POINTER(w.MSG)]),
+        (u, "DispatchMessageW"): (w.LPARAM, [ctypes.POINTER(w.MSG)]),
+        (u, "PostMessageW"): (w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+        (u, "PostQuitMessage"): (None, [ctypes.c_int]),
+        (u, "RegisterWindowMessageW"): (w.UINT, [w.LPCWSTR]),
+        (u, "ChangeWindowMessageFilterEx"): (w.BOOL, [w.HWND, w.UINT, w.DWORD, w.LPVOID]),
+        (u, "GetSystemMetrics"): (ctypes.c_int, [ctypes.c_int]),
+        (u, "LoadImageW"): (w.HANDLE, [w.HINSTANCE, ctypes.c_void_p, w.UINT, ctypes.c_int, ctypes.c_int, w.UINT]),
+        (u, "LoadIconW"): (w.HICON, [w.HINSTANCE, ctypes.c_void_p]),
+        (u, "DestroyIcon"): (w.BOOL, [w.HICON]),
+        (u, "CreatePopupMenu"): (w.HMENU, []),
+        (u, "AppendMenuW"): (w.BOOL, [w.HMENU, w.UINT, w.WPARAM, w.LPCWSTR]),
+        (u, "TrackPopupMenu"): (w.BOOL, [w.HMENU, w.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HWND,
+                                         w.LPVOID]),
+        (u, "DestroyMenu"): (w.BOOL, [w.HMENU]),
+        (u, "SetForegroundWindow"): (w.BOOL, [w.HWND]),
+        (u, "GetCursorPos"): (w.BOOL, [ctypes.POINTER(w.POINT)]),
+        (sh, "Shell_NotifyIconW"): (w.BOOL, [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]),
+    }
+    for (dll, name), (res, args) in sig.items():
+        f = getattr(dll, name)
+        f.restype, f.argtypes = res, args
+    return _Api(ctypes=ctypes, u=u, k=k, sh=sh, NID=NOTIFYICONDATAW, WNDPROC=WNDPROC, WNDCLASSEXW=WNDCLASSEXW,
+                MSG=w.MSG, POINT=w.POINT)
+
+
+class Tray:
+    """Icon in the notification area with a right-click menu and notifications.
+    It has its own hidden window and message loop in a separate thread. Menu actions
+    only go into the event queue, so Tk is only ever touched by the main thread, and
+    every Shell_NotifyIconW call happens in the tray thread."""
+
+    def __init__(self, events, notify_on=True, looks=(), look=None, sounds_on=False, collect_on=False):
+        self.events = events
+        self.notify_on = notify_on    # written by the main thread only
+        self.collect_on = collect_on  # written by the main thread only
+        self.looks = list(looks)      # [(key, name)] for the "Look" submenu
+        self.look = look              # key of the active look, written by the main thread only
+        self.sounds_on = sounds_on    # written by the main thread only
+        self.state = tr("tray_loading")
+        self.pending = []             # notifications waiting for the tray thread
+        self.lock = threading.Lock()
+        self.icon_lock = threading.Lock()   # NIM_DELETE only once, even if close() has to do it itself
+        self.api = self.hwnd = None
+        self.added = self.closed = self.closing = self.v4 = False
+        self.icons = []               # icons loaded by us (destroyed at the end)
+        self.icon = self.big = None
+        self.last_select = 0.0
+        self.taskbar_created = None
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="tray", daemon=True)
+        self.thread.start()
+        self.ready.wait(5)
+
+    # --- called by the main thread ------------------------------------------
+    def set_state(self, text):
+        with self.lock:
+            self.state = text
+        self._wake()
+
+    def notify(self, text, always=False):
+        """Short notification above the taskbar. Silent, and only if switched on;
+        always=True also when notifications are off (collecting screenshots stopped)."""
+        if not (self.notify_on or always):
+            return
+        with self.lock:
+            self.pending = (self.pending + [(text, always)])[-3:]
+        self._wake()
+
+    def close(self, linger=0.0):
+        """Removes the icon. With linger the icon stays for that many seconds (it ignores
+        clicks), so Windows still names the tool as sender of the goodbye notification.
+        Safe to call more than once."""
+        if self.closed:
+            return
+        if linger > 0 and self.hwnd and self.thread.is_alive():
+            self.closing = True
+            self.set_state(tr("tray_closed"))
+            time.sleep(linger)
+        self.closed = True
+        if self.hwnd and self.thread.is_alive():
+            self.api.u.PostMessageW(self.hwnd, 0x0010, 0, 0)            # WM_CLOSE, after pending notifications
+            self.thread.join(2.0)
+        if self.added:                                                   # tray thread did not get to it
+            self._delete()
+
+    def _wake(self):
+        if self.hwnd and not self.closed:
+            self.api.u.PostMessageW(self.hwnd, WM_TRAY_SYNC, 0, 0)
+
+    # --- tray thread ---------------------------------------------------------
+    def _run(self):
+        try:
+            api = self.api = _tray_api()
+            ctypes = api.ctypes
+            hinst = api.k.GetModuleHandleW(None)
+            self._proc = api.WNDPROC(self._wndproc)                     # keep a reference for Windows
+            wc = api.WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(api.WNDCLASSEXW)
+            wc.lpfnWndProc = self._proc
+            wc.hInstance = hinst
+            wc.lpszClassName = TRAY_CLASS
+            if not api.u.RegisterClassExW(ctypes.byref(wc)):
+                raise OSError("RegisterClassExW failed (%d)" % ctypes.get_last_error())
+            # never shown: a hidden tool window gets no taskbar button, no Alt+Tab entry and no focus
+            hwnd = api.u.CreateWindowExW(0x80 | 0x08000000, TRAY_CLASS, "SoT Map Analyzer tray", 0x80000000,
+                                         0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                raise OSError("CreateWindowExW failed (%d)" % ctypes.get_last_error())
+            self.taskbar_created = api.u.RegisterWindowMessageW("TaskbarCreated")
+            api.u.ChangeWindowMessageFilterEx(hwnd, self.taskbar_created, 1, None)      # MSGFLT_ALLOW
+            self.hwnd = hwnd
+            self._load_icons()
+            self._add()
+        except Exception as e:
+            log("Tray icon not available: %s" % e)
+            self.ready.set()
+            return
+        self.ready.set()
+        msg = api.MSG()
+        while api.u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            api.u.TranslateMessage(ctypes.byref(msg))
+            api.u.DispatchMessageW(ctypes.byref(msg))
+        for h in self.icons:
+            api.u.DestroyIcon(h)
+        self.icons = []
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        try:
+            if msg in (WM_TRAY, 0x0111, WM_TRAY_RUNNING, WM_TRAY_QUIT) and self.closing:
+                return 0                                                 # saying goodbye: no clicks, no menu
+            if msg == WM_TRAY:
+                ev = lp & 0xFFFF
+                if not self.v4:                                          # older shell: plain mouse messages
+                    ev = {0x0205: 0x007B, 0x0202: 0x0400}.get(ev, 0)     # WM_RBUTTONUP, WM_LBUTTONUP
+                    pt = self.api.POINT()
+                    self.api.u.GetCursorPos(self.api.ctypes.byref(pt))
+                    wp = (pt.x & 0xFFFF) | ((pt.y & 0xFFFF) << 16)
+                if ev == 0x007B:                                         # WM_CONTEXTMENU
+                    self._menu(hwnd, wp)
+                elif ev in (0x0400, 0x0401):                             # NIN_SELECT, NIN_KEYSELECT
+                    now = time.time()
+                    if now - self.last_select > 0.3:                     # Enter sends NIN_KEYSELECT twice
+                        self._command(TRAY_HISTORY)
+                    self.last_select = now
+                return 0
+            if msg == 0x0111:                                            # WM_COMMAND
+                self._command(wp & 0xFFFF)
+                return 0
+            if msg == WM_TRAY_SYNC:
+                self._sync()
+                return 0
+            if msg == WM_TRAY_QUIT:
+                if not self.closed:
+                    log("Tray: quit requested")
+                    self.events.put(("quit", "uninstall"))
+                    return 1
+                return 0
+            if msg == WM_TRAY_RUNNING:
+                if self.added and self.notify_on and not self.closed:
+                    self.events.put(("running",))
+                    return 1
+                return 0
+            if msg == self.taskbar_created:                              # Explorer restarted: add the icon again
+                log("Taskbar restarted")
+                old = self.icons
+                self.icons = []
+                self._delete(quiet=True)                                 # in case the shell still knows it
+                self._load_icons()
+                self._add()
+                for h in old:
+                    self.api.u.DestroyIcon(h)
+                return 0
+            if msg == 0x0010:                                            # WM_CLOSE
+                self._sync()
+                self._delete()
+                self.api.u.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:                                            # WM_DESTROY
+                self.api.u.PostQuitMessage(0)
+                return 0
+        except Exception:
+            log(traceback.format_exc())
+        return self.api.u.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _command(self, cmd):
+        ev = TRAY_EVENTS.get(cmd)
+        if TRAY_LOOK <= cmd < TRAY_LOOK + len(self.looks):
+            ev = ("look", self.looks[cmd - TRAY_LOOK][0])
+        if cmd == TRAY_UNINSTALL and not FROZEN:
+            ev = None
+        if ev and not self.closed and not self.closing:
+            log("Tray: %s" % ev[0])
+            self.events.put(ev)
+
+    def _menu(self, hwnd, anchor):
+        api = self.api
+        x = api.ctypes.c_short(anchor & 0xFFFF).value
+        y = api.ctypes.c_short((anchor >> 16) & 0xFFFF).value
+        m = api.u.CreatePopupMenu()
+        if not m:
+            return
+        sub = api.u.CreatePopupMenu() if self.looks else None
+        try:
+            api.u.AppendMenuW(m, 0, TRAY_LAST, tr("menu_last"))
+            api.u.AppendMenuW(m, 0, TRAY_HISTORY, tr("menu_history"))
+            api.u.AppendMenuW(m, 0, TRAY_SCREEN, tr("menu_screen"))
+            if sub:
+                for i, (key, name) in enumerate(self.looks):
+                    api.u.AppendMenuW(sub, 0x8 if key == self.look else 0, TRAY_LOOK + i, name)   # MF_CHECKED
+                api.u.AppendMenuW(m, 0x10, sub, tr("menu_look"))                                 # MF_POPUP
+            api.u.AppendMenuW(m, 0x8 if self.sounds_on else 0, TRAY_SOUNDS, tr("menu_sounds"))
+            api.u.AppendMenuW(m, 0x8 if self.notify_on else 0, TRAY_NOTIFY, tr("menu_notify"))   # MF_CHECKED
+            api.u.AppendMenuW(m, 0x8 if self.collect_on else 0, TRAY_COLLECT, tr("menu_collect"))
+            if self.collect_on:
+                api.u.AppendMenuW(m, 0, TRAY_COLLECT_OPEN, tr("menu_collect_open"))
+            api.u.AppendMenuW(m, 0x800, 0, None)                                                 # MF_SEPARATOR
+            if FROZEN:                                                   # nothing to uninstall when run from source
+                api.u.AppendMenuW(m, 0, TRAY_UNINSTALL, tr("menu_uninstall"))
+            api.u.AppendMenuW(m, 0, TRAY_QUIT, tr("menu_quit"))
+            # the menu only closes on a click elsewhere when its window is in the foreground;
+            # this runs only after a click on the icon, so the game is not in front anyway
+            api.u.SetForegroundWindow(hwnd)
+            cmd = api.u.TrackPopupMenu(m, 0x0100 | 0x0080 | 0x0002, x, y, 0, hwnd, None)  # RETURNCMD|NONOTIFY|RIGHTBUTTON
+            api.u.PostMessageW(hwnd, 0, 0, 0)                                              # WM_NULL
+        finally:
+            api.u.DestroyMenu(m)                 # also destroys the attached submenu
+        if cmd:
+            self._command(cmd)
+
+    def _load_icons(self):
+        u = self.api.u
+        hinst = self.api.k.GetModuleHandleW(None)
+        ico = os.path.join(RES_DIR, "icon.ico")
+
+        def load(cx, cy):
+            h = None
+            if FROZEN:                                                   # icon group 1 written by PyInstaller --icon
+                h = u.LoadImageW(hinst, 1, 1, cx, cy, 0)
+            if not h and os.path.exists(ico):                            # running from source
+                h = u.LoadImageW(None, ico, 1, cx, cy, 0x10)             # LR_LOADFROMFILE
+            if h:
+                self.icons.append(h)
+            return h
+
+        self.icon = load(u.GetSystemMetrics(49), u.GetSystemMetrics(50)) or u.LoadIconW(None, 32512)
+        self.big = load(u.GetSystemMetrics(11), u.GetSystemMetrics(12))   # for the notification
+
+    def _nid(self, flags):
+        nid = self.api.NID()
+        nid.cbSize = self.api.ctypes.sizeof(self.api.NID)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.icon
+        with self.lock:
+            nid.szTip = ("SoT Map Analyzer v%s\n%s" % (APP_VERSION, self.state))[:127]
+        return nid
+
+    def _add(self):
+        api = self.api
+        nid = self._nid(0x01 | 0x02 | 0x04 | 0x80)                       # MESSAGE | ICON | TIP | SHOWTIP
+        self.added = bool(api.sh.Shell_NotifyIconW(0, api.ctypes.byref(nid)))       # NIM_ADD
+        if self.added:
+            nid.uVersion = 4                                             # NOTIFYICON_VERSION_4
+            self.v4 = bool(api.sh.Shell_NotifyIconW(4, api.ctypes.byref(nid)))      # NIM_SETVERSION
+            log("Tray icon added" + ("" if self.v4 else " (old shell version)"))
+            self._sync()                                                 # notifications that waited for the icon
+        else:
+            # e.g. Explorer is not running yet: TaskbarCreated adds it later
+            log("Tray icon not added (error %d)" % api.ctypes.get_last_error())
+
+    def _sync(self):
+        if not self.added:
+            return                                                       # keep notifications until the icon exists
+        with self.lock:
+            texts, self.pending = self.pending, []
+        texts = [t for t, always in texts if always or self.notify_on]   # switched off while they waited
+        api = self.api
+        nid = self._nid(0x04 | 0x80)                                     # TIP | SHOWTIP
+        api.sh.Shell_NotifyIconW(1, api.ctypes.byref(nid))               # NIM_MODIFY
+        for text in texts:
+            nid = self._nid(0x10 | 0x80)                                 # INFO | SHOWTIP
+            nid.szInfoTitle = "SoT Map Analyzer"
+            nid.szInfo = text[:255]
+            # app icon, no sound, not during quiet time
+            nid.dwInfoFlags = 0x04 | 0x10 | 0x80 | (0x20 if self.big else 0)   # USER|NOSOUND|RESPECT_QUIET_TIME|LARGE
+            nid.hBalloonIcon = self.big or self.icon
+            ok = api.sh.Shell_NotifyIconW(1, api.ctypes.byref(nid))
+            log("Notification%s: %s (flags 0x%x, %s)" % ("" if ok else " failed", text, nid.dwInfoFlags,
+                                                         "large app icon" if self.big else "small app icon"))
+
+    def _delete(self, quiet=False):
+        with self.icon_lock:
+            if not self.added and not quiet:
+                return
+            was, self.added = self.added, False
+            try:
+                nid = self._nid(0)
+                ok = self.api.sh.Shell_NotifyIconW(2, self.api.ctypes.byref(nid))   # NIM_DELETE
+                if was and not quiet:
+                    log("Tray icon removed" if ok else "Tray icon not removed (error %d)"
+                        % self.api.ctypes.get_last_error())
+            except Exception as e:
+                log("Tray icon not removed: %s" % e)
+
+
+def ask_running_instance():
+    """Asks the running instance to show its "already running" notification.
+    False if it has no icon or notifications are switched off: then a message box is shown."""
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.FindWindowW.restype, u.FindWindowW.argtypes = w.HWND, [w.LPCWSTR, w.LPCWSTR]
+        u.SendMessageTimeoutW.restype = w.LPARAM
+        u.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT,
+                                          ctypes.POINTER(ctypes.c_size_t)]
+        hwnd = u.FindWindowW(TRAY_CLASS, None)
+        if not hwnd:
+            return False
+        answer = ctypes.c_size_t(0)
+        ok = u.SendMessageTimeoutW(hwnd, WM_TRAY_RUNNING, 0, 0, 0x0002, 2000, ctypes.byref(answer))  # ABORTIFHUNG
+        return bool(ok) and answer.value == 1
+    except Exception:
+        return False
+
+
+def detect_update(settings, backup_exists):
+    """True if this start follows an update: settings.json names an older version, or
+    (versions before 3.2.0 did not store it) the update helper's backup .old.exe is still there."""
+    last, cur = parse_version(settings.get("version") or ""), parse_version(APP_VERSION)
+    if last is not None and cur is not None:
+        return last < cur
+    return bool(backup_exists)
+
+
+# ----------------------------------------------------------------------------
+# Uninstall (EXE only)
+# ----------------------------------------------------------------------------
+# Removes everything the tool creates: the folder %LOCALAPPDATA%/SoT-Map-Analyzer
+# (EXE, log, settings, debug, update leftovers), the two shortcuts and, if left over
+# by the setup, its entry under installed apps. If the setup installed the tool, its
+# own uninstaller (unins000.exe) does the work. The folder is only ever derived from
+# LOCALAPPDATA, and it is checked twice: here and again in the helper script.
+def ask_yes_no(text, title="SoT Map Analyzer"):
+    try:
+        import ctypes
+        # MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST
+        return ctypes.windll.user32.MessageBoxW(None, text, title, 0x4 | 0x20 | 0x100 | 0x10000 | 0x40000) == 6
+    except Exception:
+        return False
+
+
+def known_local_appdata():
+    """%LOCALAPPDATA% as Windows knows it (SHGetKnownFolderPath), or None."""
+    return known_folder("F1B32785-6FBA-4FCF-9D55-7B8E7F157091")
+
+
+def uninstall_target():
+    """The install folder if it is safe to delete, otherwise None."""
+    base = os.environ.get("LOCALAPPDATA") or ""
+    if not base or not os.path.isabs(base):
+        return None
+    known = known_local_appdata()
+    if os.name == "nt" and (not known or os.path.normcase(os.path.abspath(known)) != os.path.normcase(os.path.abspath(base))):
+        return None                                                     # LOCALAPPDATA must be the real one
+    target = os.path.join(base, APP_NAME)
+    if os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(INSTALL_DIR)):
+        return None
+    if os.path.basename(target) != APP_NAME:
+        return None
+    real, real_base = os.path.realpath(target), os.path.realpath(base)
+    if os.path.normcase(real) == os.path.normcase(real_base):
+        return None
+    if not os.path.normcase(real).startswith(os.path.normcase(real_base) + os.sep):
+        return None
+    if not os.path.isfile(os.path.join(target, APP_NAME + ".exe")):
+        return None
+    return target
+
+
+def shortcut_paths():
+    """Start menu and desktop shortcut, as created by install_if_needed()."""
+    return [os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs",
+                         "SoT Map Analyzer.lnk"),
+            os.path.join(desktop_dir(), "SoT Map Analyzer.lnk")]
+
+
+def uninstall_script(pids, target, shortcuts, done_text, failed_text, silent):
+    """PowerShell script that removes the tool after it has exited."""
+    lines = [
+        "$ErrorActionPreference='Continue'",
+        "$t=%s; $base=$env:LOCALAPPDATA" % _ps_quote(target),
+        "$ids=@(%s)" % ",".join(str(int(p)) for p in pids),
+        "$msgok=%s; $msgfail=%s" % (_ps_quote(done_text), _ps_quote(failed_text)),
+        "# 1. wait up to 20 s until the tool has exited",
+        "$d=(Get-Date).AddSeconds(20)",
+        "while((Get-Date) -lt $d -and @(Get-Process -Id $ids -ErrorAction SilentlyContinue).Count){ Start-Sleep -Milliseconds 250 }",
+        "# 2. check the folder again: not empty, ends in \\SoT-Map-Analyzer, inside LOCALAPPDATA",
+        "$ok=$false",
+        "try{",
+        "  $b=[System.IO.Path]::GetFullPath($base).TrimEnd('\\')",
+        "  $f=[System.IO.Path]::GetFullPath($t).TrimEnd('\\')",
+        "  $ok=($t -ne '') -and ($base -ne '') -and [System.IO.Path]::IsPathRooted($base) -and ($f -eq $t.TrimEnd('\\'))"
+        " -and $f.EndsWith('\\SoT-Map-Analyzer', [StringComparison]::OrdinalIgnoreCase)"
+        " -and $f.StartsWith($b + '\\', [StringComparison]::OrdinalIgnoreCase) -and ($f -ne $b)",
+        "}catch{ $ok=$false }",
+        "if(-not $ok){ %sexit 2 }" % ("" if silent else
+                                     "[void](New-Object -ComObject WScript.Shell).Popup($msgfail, 6, 'SoT Map Analyzer', 48); "),
+        "$t=$f; $exe=$t + '\\SoT-Map-Analyzer.exe'",
+        "function IsExe($p){ try{ return ($p -and ($p -match '^[A-Za-z]:\\\\') -and ([System.IO.Path]::GetFullPath($p) -ieq $exe)) }catch{ return $false } }",
+        "Get-Process -Name 'SoT-Map-Analyzer' -ErrorAction SilentlyContinue | Where-Object { IsExe $_.Path } |"
+        " Stop-Process -Force -ErrorAction SilentlyContinue",
+        "Start-Sleep -Milliseconds 500",
+        "# 3. shortcuts, only if they point exactly at the EXE in the folder",
+        "$sh=New-Object -ComObject WScript.Shell",
+        "$links=@(%s)" % ",".join(_ps_quote(x) for x in shortcuts),
+        "function Ours($l){ try{ return ((Test-Path -LiteralPath $l) -and (IsExe $sh.CreateShortcut($l).TargetPath)) }catch{ return $false } }",
+        "foreach($l in $links){ if(Ours $l){ try{ Remove-Item -LiteralPath $l -Force }catch{} } }",
+        "# 4. entry under installed apps left over by the setup (same folder and our name)",
+        "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue | ForEach-Object {",
+        "  $e=Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue",
+        "  if($e.InstallLocation -and ($e.InstallLocation.TrimEnd('\\') -ieq $t) -and ($e.DisplayName -like 'SoT Map Analyzer*')){",
+        "    Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue }",
+        "}",
+        "# 5. the folder; a link is removed without following it, Directory.Delete does not recurse into links",
+        "for($k=0; $k -lt 20 -and (Test-Path -LiteralPath $t); $k++){",
+        "  try{",
+        "    $i=Get-Item -LiteralPath $t -Force",
+        "    if($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint){ [System.IO.Directory]::Delete($t) }",
+        "    else{ [System.IO.Directory]::Delete($t, $true) }",
+        "  } catch { Start-Sleep -Milliseconds 500 }",
+        "}",
+        "$left=(Test-Path -LiteralPath $t) -or @($links | Where-Object { Ours $_ }).Count",
+    ]
+    if not silent:
+        lines += [
+            "$w=New-Object -ComObject WScript.Shell",
+            "if($left){ [void]$w.Popup($msgfail, 6, 'SoT Map Analyzer', 48) } else { [void]$w.Popup($msgok, 6, 'SoT Map Analyzer', 64) }",
+        ]
+    lines.append("if($left){ exit 1 } else { exit 0 }")
+    return "\n".join(lines)
+
+
+def stop_running_instance():
+    """Asks a running instance to quit (WM_TRAY_QUIT) and waits up to 5 s for it.
+    Returns its process id in a list, or an empty list."""
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.FindWindowW.restype, u.FindWindowW.argtypes = w.HWND, [w.LPCWSTR, w.LPCWSTR]
+        u.GetWindowThreadProcessId.restype = w.DWORD
+        u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        u.PostMessageW.restype, u.PostMessageW.argtypes = w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        hwnd = u.FindWindowW(TRAY_CLASS, None)
+        if not hwnd:
+            return []
+        pid = w.DWORD(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        u.PostMessageW(hwnd, WM_TRAY_QUIT, 0, 0)
+        deadline = time.time() + 5
+        while mutex_exists(MUTEX_NAME) and time.time() < deadline:
+            time.sleep(0.1)
+        return [pid.value] if pid.value else []
+    except Exception:
+        return []
+
+
+def run_uninstall(silent=False, from_running=False):
+    """Uninstalls the tool. Returns True if a remover was started (the running tool
+    should then quit at once), False if nothing happens."""
+    if mutex_exists(UPDATE_MUTEX_NAME):
+        if not silent:
+            message_box(tr("uninstall_busy"))
+        log("Uninstall: update in progress, nothing done")
+        return False
+    target = uninstall_target()
+    if not target:
+        log("Uninstall: refused, unexpected folder %s" % INSTALL_DIR)
+        message_box(tr("uninstall_failed", path=INSTALL_DIR), error=True)
+        return False
+    flags = 0x00000008 | 0x00000200                                     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    setup = os.path.join(target, "unins000.exe")
+    if os.path.isfile(setup):
+        # installed by the setup: its uninstaller asks and removes everything itself
+        args = [setup] + (["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"] if silent else [])
+        subprocess.Popen(args, cwd=tempfile.gettempdir(), close_fds=True, env=restart_env(), creationflags=flags)
+        log("Uninstall: setup uninstaller started")
+        return True
+    if not silent and not ask_yes_no(tr("uninstall_confirm")):
+        log("Uninstall: cancelled")
+        return False
+    target = uninstall_target()                                         # again, after the question
+    if not target:
+        message_box(tr("uninstall_failed", path=INSTALL_DIR), error=True)
+        return False
+    pids = [os.getpid()]
+    try:
+        if os.getppid():
+            pids.append(os.getppid())
+    except Exception:
+        pass
+    if not from_running:
+        pids += stop_running_instance()
+    script = uninstall_script(pids, target, shortcut_paths(), tr("uninstall_done"),
+                              tr("uninstall_failed", path=target), silent)
+    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                      "-EncodedCommand", enc], cwd=tempfile.gettempdir(), close_fds=True, env=restart_env(),
+                     creationflags=0x08000000 | 0x00000200)              # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
+    log("Uninstall: removing %s" % target)
+    return True
+
+
+# ----------------------------------------------------------------------------
 # Recent scans
 # ----------------------------------------------------------------------------
 def add_to_history(history, entry, size=None):
@@ -1158,10 +2489,20 @@ def main():
     except Exception:
         pass
     log("Language: %s" % load_language())
+    args = [a.lower() for a in sys.argv[1:]]
+    if "--uninstall" in args:                    # SoT-Map-Analyzer.exe --uninstall [--silent]
+        if not FROZEN:
+            message_box(tr("uninstall_source"))
+        else:
+            run_uninstall(silent="--silent" in args)
+        return
     if install_if_needed():
         return
     if already_running():
-        message_box(tr("msg_running"))
+        if ask_running_instance():               # its icon shows the notification
+            log("Already running, the running instance was notified")
+        else:
+            message_box(tr("msg_running"))
         return
     claim_single_instance()
 
@@ -1170,9 +2511,14 @@ def main():
     import keyboard
 
     events = queue.Queue()
+    scans = queue.Queue()                     # one entry per F9, taken by the scan thread
     busy = threading.Lock()
     tl = threading.local()
     state = {"engine": None, "history": [], "settings": load_settings()}
+    updated = detect_update(state["settings"], FROZEN and os.path.exists(OLD_EXE))
+    if state["settings"].get("version") != APP_VERSION:
+        state["settings"]["version"] = APP_VERSION
+        save_settings(state["settings"])
 
     def game_center():
         try:
@@ -1199,6 +2545,7 @@ def main():
         if not hasattr(tl, "sct"):
             tl.sct = mss.mss()
         mons = tl.sct.monitors[1:]
+        state["screens"] = len(mons)
         game = pick_game_monitor(mons, game_center())
         return game, pick_overlay_monitor(mons, game, state["settings"].get("screen", "auto"))
 
@@ -1206,7 +2553,24 @@ def main():
         return np.ascontiguousarray(np.array(tl.sct.grab(game))[:, :, :3])
 
     game0, (omon0, oside0) = monitors()
-    ov = Overlay(tk, omon0)
+    fg, pid, _ = foreground_info()            # before the first Tk window: Windows hands it the foreground
+    if fg and pid != os.getpid():
+        state["front"] = fg
+    import skins
+    app = tk.Tk()                             # hidden; owns the main loop, every look window belongs to it
+    app.withdraw()
+    gate = SoundGate(state["settings"].get("sounds", False) is True)
+    try:
+        volume = int(state["settings"].get("volume", 35))
+    except Exception:
+        volume = 35
+    ov = Looks(tk, app, state["settings"].get("skin", skins.DEFAULT), gate, omon0, volume)
+    app.report_callback_exception = ov.on_tk_error
+    try:
+        # Tcl-level background errors would otherwise open a dialog; they only go to the log
+        app.tk.createcommand("bgerror", lambda *a: log("Tk background error: %s" % " ".join(str(x) for x in a)))
+    except Exception:
+        pass
     ov.place(omon0, oside0)
 
     def load():
@@ -1230,7 +2594,7 @@ def main():
 
     def install_update():
         if not busy.acquire(False):          # let a running scan finish first
-            ov.root.after(300, install_update)
+            app.after(300, install_update)
             return
         try:
             launch_swap()
@@ -1245,12 +2609,35 @@ def main():
         if mutex_exists(UPDATE_MUTEX_NAME) or time.time() > deadline:
             events.put(("quit", "update"))
         else:
-            ov.root.after(100, wait_for_helper, deadline)
+            app.after(100, wait_for_helper, deadline)
+
+    def start_scan():
+        # F9, in the Tk thread: immediate feedback, then the recognition in the scan thread.
+        # busy is taken here and released by the scan thread, so a second F9 waits its turn.
+        if state["engine"] is None or not busy.acquire(False):
+            return
+        state["menu_open"] = bool(ov.visible and ov.view == "history")
+        try:
+            game, target = monitors()
+            if target[0] == game:
+                # overlay on the game screen: it must not be in the screenshot, only a sound
+                if ov.visible:
+                    ov.hide()
+                gate.play("scan")
+            else:
+                ov.place(target[0], target[1])
+                ov.show_scanning()
+        except Exception:
+            log(traceback.format_exc())
+        app.after(34, scans.put, True)       # two frames later, so the feedback is on screen
+
+    def scan_thread():
+        while True:
+            scans.get()
+            scan()
 
     def scan():
         engine = state["engine"]
-        if engine is None or not busy.acquire(False):
-            return
         t0 = time.perf_counter()
         try:
             game, target = monitors()
@@ -1266,6 +2653,15 @@ def main():
             ms = (time.perf_counter() - t0) * 1000
             events.put(("result", res, sure, ms, frames, target, game))
             log("Scan: %s (%s, %d ms)" % (res[:2] if res else "-", "sure" if sure else "unsure", ms))
+            if state["settings"].get("collect"):
+                # after the result is on its way; a write error never disturbs the scan
+                try:
+                    kept = collect_shot(img, res, sure)
+                except Exception as e:
+                    log("Collecting screenshots failed: %s" % e)
+                    kept = "error"
+                if kept != "ok":
+                    events.put(("collect_off", kept))
             if SAVE_DEBUG or not sure:
                 os.makedirs(DEBUG_DIR, exist_ok=True)
                 cv2.imencode(".png", img)[1].tofile(os.path.join(DEBUG_DIR, "screenshot.png"))
@@ -1275,17 +2671,88 @@ def main():
         finally:
             busy.release()
 
-    def toggle_overlay():
-        # F10: hide when visible, otherwise show the recent scans until F10 is pressed again
+    def show_last():
+        # Ctrl+F9: the last result again, without a screenshot; hides a visible overlay
         if ov.visible:
             ov.hide()
+            log("Overlay: hidden")
             return
         game, target = monitors(refresh=True)
         ov.place(target[0], target[1])
         if not state["history"]:
             ov.show_message(tr("no_scan_yet"), tr("no_scan_sub"), AMBER, seconds=None)
+            log("Overlay: no scan yet")
             return
-        ov.show_history(state["history"], seconds=None)
+        e = state["history"][0]
+        gate.swap = {"sure": "open", "unsure": "open"}   # nothing new was recognized
+        try:
+            ov.show_result(e["res"], e["sure"], e["ms"], e["thumb"], e["frames"], history=state["history"])
+        finally:
+            gate.swap = {}
+        log("Overlay: last result")
+
+    def switch_look(key=None):
+        # Ctrl+F10 or the menu: next or chosen look, remembered in settings.json, at once
+        chosen = key or skins.next_look(state["settings"].get("skin", skins.DEFAULT))
+        back = ov.last if ov.visible and ov.view in ("history", "result") else None
+        menu = bool(back) and ov.view == "history"
+        state["settings"]["skin"] = chosen
+        save_settings(state["settings"])
+        active = ov.switch(chosen)
+        tray.look = active
+        state["look_job"] = state.get("look_job", 0) + 1
+        job = state["look_job"]
+        ov.show_message(tr("look_title"), "%s\n%s" % (skins.title(active), tr("look_hint")), CYAN,
+                        seconds=None if back else 3, kind="switch")
+        if back:
+            # a view was open: show the name briefly, then that view again in the new look
+            def again():
+                if state["look_job"] == job and ov.visible and ov.view == "message":
+                    if menu:
+                        show_menu()           # status line with the new look
+                    else:
+                        ov.replay(back)
+            app.after(2000, again)
+
+    def menu_info():
+        # key bar and status line of the F10 menu, in the user's language
+        def key(name):
+            return tr(name).split("\t")[-1]
+        ctrl = key("menu_last")[:-2]                     # "Ctrl+" or "Strg+"
+        screen = state["settings"].get("screen", "auto")
+        if screen == "auto":
+            where = tr("status_auto")
+        elif screen == "game":
+            where = tr("status_game")
+        else:
+            where = "%s/%d" % (screen, max(1, state.get("screens", 1)))
+        return {"keys": [("F9", tr("key_scan")), (key("menu_last"), tr("key_last")), ("F10", tr("key_close")),
+                         (key("menu_screen"), tr("key_screen")), (ctrl + "F10", tr("key_look")),
+                         (key("menu_quit"), tr("key_quit"))],
+                "status": [(tr("status_look"), skins.title(ov.key)), (tr("status_screen"), where),
+                           (tr("status_sound"), tr("status_on") if gate.on else tr("status_off"))]
+                + ([(tr("status_collect"), "%d/%d" % (collect_usage(collect_dir())[0], COLLECT_MAX_FILES))]
+                   if state["settings"].get("collect") else []),
+                "version": "v" + APP_VERSION}
+
+    def show_menu():
+        # F10 view: recent scans (or the hint that there are none yet), key bar, status line; stays open
+        ov.show_history(state["history"], seconds=None, menu=menu_info())
+
+    def menu_again(job):
+        if state.get("menu_job") == job and ov.visible and ov.view in ("result", "message"):
+            show_menu()
+
+    def toggle_overlay():
+        # F10: hide when visible, otherwise show the menu until F10 is pressed again
+        if ov.visible:
+            ov.hide()
+            log("Overlay: hidden")
+            return
+        game, target = monitors(refresh=True)
+        ov.place(target[0], target[1])
+        show_menu()
+        log("Overlay: menu")
 
     def switch_screen():
         # Shift+F10: next screen, remembered in settings.json
@@ -1307,86 +2774,197 @@ def main():
         state["screen_job"] = state.get("screen_job", 0) + 1
         job = state["screen_job"]
         ov.show_message(tr("screen_title"), "%s\n%s" % (sub, tr("screen_hint")), CYAN,
-                        seconds=None if reopen else 3)
+                        seconds=None if reopen else 3, kind="switch")
         if reopen:
             # the history was open: show the hint briefly, then bring the history back (unless F10 closed it)
             def back():
                 if state["screen_job"] == job and ov.visible and ov.view == "message":
-                    ov.show_history(state["history"], seconds=None)
-            ov.root.after(2000, back)
-
-    splash = {"w": None}
+                    show_menu()
+            app.after(2000, back)
 
     def after_intro():
-        splash["w"] = None
+        pass
+
+    def guard_focus():
+        # Tk activates its windows when it shows them; whatever was in front (the game)
+        # gets the foreground back at once. The tray menu and message boxes are not Tk windows.
+        fg, pid, cls = foreground_info()
+        if not fg:
+            return
+        if pid != os.getpid():
+            state["front"] = fg
+        elif cls == "TkTopLevel" and state.get("front") and give_back_foreground(state["front"]):
+            state["focus_back"] = state.get("focus_back", 0) + 1
+            if state["focus_back"] in (1, 10, 100):
+                log("Foreground given back (%d)" % state["focus_back"])
 
     def pump():
+        guard_focus()
         try:
             while True:
                 ev = events.get_nowait()
                 if ev[0] == "quit":
-                    log("Exited (update)" if len(ev) > 1 else "Exited (Shift+F9)")
+                    reason = ev[1] if len(ev) > 1 else "Shift+F9"
+                    log("Exited (%s)" % reason)
                     try:
                         keyboard.unhook_all()
                     except Exception:
                         pass
-                    ov.root.destroy()
+                    if reason not in ("update", "uninstall"):
+                        gate.play("quit")
+                    ov.hide()
+                    if reason in ("update", "uninstall"):
+                        tray.close()                     # icon gone at once, no notification
+                    else:
+                        # a new start may begin at once; the icon stays a few seconds so that
+                        # Windows names the tool as sender of the goodbye notification
+                        release_single_instance()
+                        if tray.notify_on:
+                            tray.notify(tr("notify_quit"))
+                            state["linger"] = 4.0
+                    ov.dispose()
+                    app.destroy()
                     return
+                elif ev[0] == "uninstall":
+                    if run_uninstall(silent=False, from_running=True):
+                        events.put(("quit", "uninstall"))
                 elif ev[0] == "loaded":
                     engine = state["engine"]
-                    keyboard.add_hotkey(HOTKEY_SCAN, scan)
-                    keyboard.add_hotkey(HOTKEY_QUIT, lambda: events.put(("quit",)))
-                    # on release, so holding the key (auto-repeat) toggles only once
-                    keyboard.add_hotkey(HOTKEY_TOGGLE, lambda: events.put(("toggle",)), trigger_on_release=True)
-                    keyboard.add_hotkey(HOTKEY_SCREEN, lambda: events.put(("screen",)), trigger_on_release=True)
+                    # one action per press, also while the key is held (see HotkeyWatcher)
+                    watcher = HotkeyWatcher({HOTKEY_SCAN: "scan", HOTKEY_QUIT: "quit", HOTKEY_LAST: "last",
+                                             HOTKEY_LOOK: "look", HOTKEY_TOGGLE: "toggle",
+                                             HOTKEY_SCREEN: "screen"},
+                                            key_scan_codes(keyboard), modifier_down)
+                    names = {"scan": HOTKEY_SCAN, "quit": HOTKEY_QUIT, "last": HOTKEY_LAST,
+                             "look": HOTKEY_LOOK, "toggle": HOTKEY_TOGGLE, "screen": HOTKEY_SCREEN}
+
+                    def on_key(e, watcher=watcher, names=names):
+                        try:
+                            action = watcher.feed(e.event_type == "down", e.scan_code, e.name, e.time)
+                            if action:
+                                log("Hotkey: %s" % "+".join(k.capitalize() if k in HotkeyWatcher.MODIFIERS
+                                                            else k.upper() for k in names[action].split("+")))
+                                events.put((action,))
+                        except Exception:
+                            log(traceback.format_exc())
+                    keyboard.hook(on_key)
                     status = tr("islands_ready", n=len(engine.names)) if engine.names else tr("no_island_data")
                     log("Ready: %s" % status)
-                    if splash["w"] is not None:
-                        splash["w"].finish_loading(status)
+                    tray.set_state(tr("tray_ready") if engine.names else status)
+                    note = tr("notify_updated", v="v" + APP_VERSION) if updated else tr("notify_ready")
+                    if state["settings"].get("collect"):
+                        note += " " + tr("notify_collect")       # nobody collects without knowing
+                    tray.notify(note)
+                    if ov.intro_running():
+                        ov.finish_intro(status)
                     else:
-                        ov.show_message(tr("ready"), "%s\n%s" % (status, tr("hotkeys_msg")), CYAN)
+                        ov.show_message(tr("ready"), "%s\n%s" % (status, tr("hotkeys_msg")), CYAN, kind="ready")
+                elif ev[0] == "scan":
+                    start_scan()
+                elif ev[0] == "last":
+                    show_last()
+                elif ev[0] == "look":
+                    switch_look(ev[1] if len(ev) > 1 else None)
+                elif ev[0] == "sounds":
+                    # menu switch, remembered in settings.json
+                    ov.set_sounds(not gate.on)
+                    tray.sounds_on = gate.on
+                    state["settings"]["sounds"] = gate.on
+                    save_settings(state["settings"])
+                    log("Sounds: %s" % ("on" if gate.on else "off"))
+                    if ov.visible and ov.view == "history":
+                        show_menu()
+                elif ev[0] == "collect":
+                    # tray switch: keep every F9 screenshot in Pictures\\SoT Map Analyzer
+                    on = not state["settings"].get("collect")
+                    state["settings"]["collect"] = on
+                    save_settings(state["settings"])
+                    tray.collect_on = on
+                    log("Collecting screenshots: %s (%s)" % ("on" if on else "off", collect_dir()))
+                    if on:
+                        tray.notify(tr("notify_collect"))
+                    if ov.visible and ov.view == "history":
+                        show_menu()
+                elif ev[0] == "collect_off":
+                    # limit reached or the folder cannot be written: switch off and say so
+                    state["settings"]["collect"] = False
+                    save_settings(state["settings"])
+                    tray.collect_on = False
+                    log("Collecting screenshots switched off: %s" % ev[1])
+                    tray.notify(tr("notify_collect_full") if ev[1] == "full" else tr("notify_collect_error"), always=True)
+                    if ov.visible and ov.view == "history":
+                        show_menu()
+                elif ev[0] == "collect_open":
+                    try:
+                        os.makedirs(collect_dir(), exist_ok=True)
+                        os.startfile(collect_dir())
+                    except Exception as e:
+                        log("Screenshot folder not opened: %s" % e)
                 elif ev[0] == "toggle":
                     toggle_overlay()
                 elif ev[0] == "screen":
                     switch_screen()
+                elif ev[0] == "notify":
+                    # menu switch, remembered in settings.json
+                    tray.notify_on = not tray.notify_on
+                    state["settings"]["notify"] = tray.notify_on
+                    save_settings(state["settings"])
+                    log("Notifications: %s" % ("on" if tray.notify_on else "off"))
+                elif ev[0] == "running":
+                    tray.notify(tr("notify_running"))
                 elif ev[0] == "update":
                     text = tr("update_installing", v=ev[1])
-                    if splash["w"] is not None:
-                        splash["w"].finish_loading(text)
-                    ov.show_message("UPDATE", "%s\n%s" % (ev[1], tr("update_restart")), CYAN)
-                    ov.root.after(2500, install_update)
+                    if ov.intro_running():
+                        ov.finish_intro(text)
+                    ov.show_message("UPDATE", "%s\n%s" % (ev[1], tr("update_restart")), CYAN, kind="update")
+                    app.after(2500, install_update)
                 elif ev[0] == "error":
-                    if splash["w"] is not None:
-                        splash["w"].finish_loading(tr("error_log"))
-                    ov.show_message(tr("error"), ev[1], RED)
+                    tray.set_state(tr("error"))
+                    if ov.intro_running():
+                        ov.finish_intro(tr("error_log"))
+                    ov.show_message(tr("error"), ev[1], RED, kind="error")
                 elif ev[0] == "result":
                     engine = state["engine"]
                     _, res, sure, ms, frames, target, game = ev
                     ov.place(target[0], target[1])
+                    # the menu was open: the result stays for the usual time, then the menu comes back
+                    back = state.pop("menu_open", False)
+                    secs = None if back else OVERLAY_SECONDS
                     if not engine.names:
-                        ov.show_message(tr("no_maps"), tr("no_maps_sub"), RED, ms)
+                        ov.show_message(tr("no_maps"), tr("no_maps_sub"), RED, ms, seconds=secs, kind="error")
                     elif not res or res[0][0] < 8:
                         ov.show_message(tr("no_map_found"),
                                         tr("no_map_sub", w=game["width"], h=game["height"], x=game["left"], y=game["top"]),
-                                        AMBER, ms)
+                                        AMBER, ms, seconds=secs, kind="none")
                     else:
                         thumb = engine.thumbs[engine.names.index(res[0][1])]
                         state["history"] = add_to_history(state["history"],
                                                           history_entry(res, sure, ms, thumb, frames))
-                        ov.show_result(res, sure, ms, thumb, frames, history=state["history"])
+                        ov.show_result(res, sure, ms, thumb, frames, seconds=secs, history=state["history"])
+                    if back:
+                        state["menu_job"] = state.get("menu_job", 0) + 1
+                        app.after(int(OVERLAY_SECONDS * 1000), menu_again, state["menu_job"])
         except queue.Empty:
             pass
-        ov.root.after(8, pump)
+        app.after(8, pump)
 
     log("Start. Game monitor %dx%d at %d/%d, overlay monitor %dx%d at %d/%d" % (
         game0["width"], game0["height"], game0["left"], game0["top"],
         omon0["width"], omon0["height"], omon0["left"], omon0["top"]))
-    if SHOW_INTRO:
-        splash["w"] = Splash(tk, ov.root, game0, after_intro)
-    threading.Thread(target=load, daemon=True).start()
-    threading.Thread(target=update_worker, daemon=True).start()
-    pump()
-    ov.root.mainloop()
+    tray = Tray(events, state["settings"].get("notify", True) is not False,
+                [(k, skins.title(k)) for k in skins.KEYS], ov.key, gate.on,
+                state["settings"].get("collect") is True)
+    try:
+        if SHOW_INTRO:
+            ov.start_intro(game0, after_intro)
+        threading.Thread(target=load, daemon=True).start()
+        threading.Thread(target=update_worker, daemon=True).start()
+        threading.Thread(target=scan_thread, name="scan", daemon=True).start()
+        pump()
+        app.mainloop()
+        tray.close(linger=state.get("linger", 0.0))
+    finally:
+        tray.close()                             # the icon must not stay behind, also after a crash
 
 
 if __name__ == "__main__":
