@@ -61,7 +61,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.2"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.3"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (inside the EXE)
@@ -2265,11 +2265,16 @@ def install_if_needed():
 # Auto-updater (EXE only)
 # ----------------------------------------------------------------------------
 # Source: releases of UPDATE_REPO on UPDATE_HOST (GitHub or a server with a compatible
-# release API /api/v1, both return the same JSON). A release needs two assets:
+# release API /api/v1, both return the same JSON). The release needs the asset
 #   SoT-Map-Analyzer.exe          the new EXE
-#   SoT-Map-Analyzer.exe.sha256   its SHA256 (written by build_exe.bat)
-# If the hash is missing or does not match, nothing is updated. Every error
-# (including no internet, WinError 10013) only goes to the log, the tool keeps running.
+# and its SHA256 from one of these, in this order:
+#   1. the asset's "digest" field ("sha256:<64 hex>", GitHub computes it on upload)
+#   2. the asset SoT-Map-Analyzer.exe.sha256 (written by build_exe.bat; for servers
+#      without "digest")
+# A digest with another algorithm or the wrong length counts as missing. If both are
+# there, they must agree. If there is no valid hash or the download does not match it,
+# nothing is updated. Every error (including no internet, WinError 10013) only goes to
+# the log, the tool keeps running.
 UPDATE_EXE = APP_NAME + ".exe"
 UPDATE_SHA = UPDATE_EXE + ".sha256"
 UPDATE_MAX_BYTES = 300 * 1024 * 1024
@@ -2302,24 +2307,38 @@ def release_api_url(host=None, repo=None):
 
 
 def pick_release_assets(release, repo=None, host=None):
-    """Finds EXE and SHA256 in the release. Only download links of exactly this repo count."""
+    """Finds EXE and SHA256 file in the release. Only download links of exactly this repo count.
+    Two assets of this repo with the same name make it ambiguous: then neither is used."""
     prefix = "%s/%s/releases/download/" % ((host or UPDATE_HOST).rstrip("/"), repo or UPDATE_REPO)
-    exe = sha = None
+    exe, sha = [], []
     for a in release.get("assets") or []:
         url = a.get("browser_download_url") or ""
         if not url.startswith(prefix):
             continue
         if a.get("name") == UPDATE_EXE:
-            exe = a
+            exe.append(a)
         elif a.get("name") == UPDATE_SHA:
-            sha = a
-    return exe, sha
+            sha.append(a)
+    if len(exe) > 1 or len(sha) > 1:
+        return None, None
+    return (exe[0] if exe else None), (sha[0] if sha else None)
 
 
 def parse_sha256(text):
     """First word of the .sha256 file, must be 64 hex characters."""
     tok = (text or "").strip().split()
     h = tok[0].lower() if tok else ""
+    if len(h) == 64 and all(c in "0123456789abcdef" for c in h):
+        return h
+    return None
+
+
+def parse_digest(value):
+    """The release API's asset digest, exactly "sha256:" + 64 hex characters. Anything else
+    (other algorithm, wrong length, spaces, not a string) returns None, i.e. counts as missing."""
+    if not isinstance(value, str) or not value.startswith("sha256:"):
+        return None
+    h = value[len("sha256:"):].lower()
     if len(h) == 64 and all(c in "0123456789abcdef" for c in h):
         return h
     return None
@@ -2345,18 +2364,27 @@ def check_for_update():
         log("Update: up to date (%s, latest release %s)" % (APP_VERSION, tag or "-"))
         return None
     exe, sha = pick_release_assets(release)
-    if not exe or not sha:
-        log("Update %s: EXE or SHA256 missing in the release, skipped" % tag)
+    if not exe:
+        log("Update %s: EXE missing in the release, skipped" % tag)
+        return None
+    want = parse_digest(exe.get("digest"))
+    if not want and not sha:
+        log("Update %s: no SHA256 for the EXE in the release (digest or .sha256), skipped" % tag)
         return None
     size = int(exe.get("size") or 0)
     if not 0 < size <= UPDATE_MAX_BYTES:
         log("Update %s: implausible size %s, skipped" % (tag, size))
         return None
-    with _http_get(sha["browser_download_url"]) as r:
-        want = parse_sha256(r.read(4096).decode("ascii", "replace"))
-    if not want:
-        log("Update %s: SHA256 file unreadable, skipped" % tag)
-        return None
+    if sha:
+        with _http_get(sha["browser_download_url"]) as r:
+            from_file = parse_sha256(r.read(4096).decode("ascii", "replace"))
+        if not from_file:
+            log("Update %s: SHA256 file unreadable, skipped" % tag)
+            return None
+        if want and from_file != want:
+            log("Update %s: digest and SHA256 file disagree, skipped" % tag)
+            return None
+        want = from_file
     log("Update: downloading %s (%d bytes)" % (tag, size))
     h, got = hashlib.sha256(), 0
     with _http_get(exe["browser_download_url"], timeout=60) as r, open(UPDATE_PART, "wb") as f:

@@ -254,9 +254,9 @@ The technical details. You do not need any of this to use the tool.
 
 <br>
 
-Every file in a release has a `.sha256` file next to it. To check that your download is the file from the
-release, run this in PowerShell in your download folder and compare the result with the hash in the
-`.sha256` file:
+The SHA256 of each file is listed in the download table of its release. To check that your download is the
+file from the release, run this in PowerShell in your download folder and compare the result with the hash
+in that table:
 
 ```powershell
 Get-FileHash .\SoT-Map-Analyzer-Setup.exe -Algorithm SHA256
@@ -353,7 +353,7 @@ The island data is made from the island maps of the [Sea of Thieves Wiki](https:
 SoT Map Analyzer is free to use, and its source is open to read. It is the author's own work: you may not
 change it or publish your own version. The details are in the [license](LICENSE). The released program files include
 third-party libraries under their own licenses; the license texts are in `THIRD-PARTY-NOTICES.txt`, which
-is attached to every release and sits in the program folder.
+is packed into the program and placed in the program folder when it starts.
 
 ## Contributing
 
