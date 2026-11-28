@@ -61,7 +61,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.1"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.2"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (inside the EXE)
@@ -1257,6 +1257,18 @@ class SoundGate:
             log("Sound %s not played: %s" % (name, e))
 
 
+def parse_geometry(g, old=None):
+    """(x, y, w, h) from a geometry string as this program writes it ("WxH+X+Y", X and Y may be
+    negative as "+-5"; "+X+Y" keeps the size of old). None if it cannot be read."""
+    try:
+        size, _, pos = g.partition("+")
+        x, y = [int(v) for v in pos.split("+")]
+        w, h = [int(v) for v in size.split("x")] if size else old[2:]
+        return x, y, int(w), int(h)
+    except Exception:
+        return None
+
+
 def look_window_class(tk, app):
     """A look creates its overlay window with tk.Tk(). Here that is a Toplevel of the one
     hidden app root, so a look can be replaced while the program runs. The window
@@ -1267,6 +1279,22 @@ def look_window_class(tk, app):
         def __init__(self, *a, **kw):
             tk.Toplevel.__init__(self, app)
             self._jobs = set()
+            self.placed = None            # (x, y, w, h) last set with geometry()
+            self.on_geometry = None       # called with it (the look picker docks to the overlay)
+
+        def geometry(self, *a):
+            result = tk.Toplevel.geometry(self, *a)
+            if a and a[0]:
+                rect = parse_geometry(a[0], self.placed)
+                if rect is None:
+                    return result
+                self.placed = rect
+                if self.on_geometry:
+                    try:
+                        self.on_geometry(self.placed)
+                    except Exception:
+                        log(traceback.format_exc())
+            return result
 
         def after(self, ms, func=None, *args):
             if func is None:
@@ -1343,6 +1371,7 @@ class Looks:
         self.last = None              # last show_* call that can be shown again: (name, args, kwargs)
         self.intro = None             # running Splash and its end callback
         self.on_fallback = None       # called with the fallback's key after a look failed (look picker mark)
+        self.on_geometry = None       # called with (x, y, w, h) when the overlay window moves or changes size
         if key not in skins.KEYS:
             log("Unknown look %r, using %s" % (key, skins.title(skins.FALLBACK)))
             key = skins.FALLBACK
@@ -1361,6 +1390,14 @@ class Looks:
     def root(self):
         return self.ov.root
 
+    def rect(self):
+        """(x, y, w, h) of the overlay window as last placed, None if unknown."""
+        return getattr(getattr(self.ov, "root", None), "placed", None)
+
+    def _geometry(self, rect):
+        if self.on_geometry:
+            self.on_geometry(rect)
+
     # --- building and replacing ------------------------------------------------
     def _load(self, key):
         if key not in self.classes:
@@ -1374,6 +1411,8 @@ class Looks:
         try:
             Ov = self._load(key)[0]
             ov = Ov(self.look_tk, self.spot[0])
+            if hasattr(ov.root, "on_geometry"):
+                ov.root.on_geometry = self._geometry
             ov.place(*self.spot)
         except Exception:
             if key == self.skins.FALLBACK:
@@ -1585,8 +1624,9 @@ class Looks:
 # Look picker (Ctrl+F10)
 # ----------------------------------------------------------------------------
 PICKER_SECONDS = 8            # closes this long after the last input (open, choice, click)
-PICKER_OVERLAY_ROOM = 640     # widest overlay (600 px) and its margin: the picker stays clear of it
-PICKER_OVERLAY_DEPTH = 560    # lowest edge of the tallest overlay (Deep Sea menu, 24 + 522 px) and a margin
+PICKER_OVERLAY_W = 600        # widest overlay of all looks (Mono)
+PICKER_OVERLAY_H = 522        # tallest overlay of all looks (Deep Sea menu)
+OVERLAY_MARGIN = 24           # every look puts its overlay this far from the top and the screen edge
 
 
 def work_area(mon):
@@ -1617,32 +1657,47 @@ def work_area(mon):
     return dict(mon)
 
 
-class LookPicker:
-    """All looks at once in a strip at the bottom of the overlay's screen, each with a small preview
-    in its own colours and fonts, its direct key and a mark on the active one. One click or one key
-    chooses a look. The window belongs to the hidden app root, not to a look, so it survives every
-    look switch, also the fallback to Classic.
+BRIDGE_KEY = "#ff00fe"         # transparent colour of the bridge window (Windows leaves it out and clicks go through)
 
-    Unlike the overlay it takes clicks (it is the only window of the tool that does), but like
+
+class LookPicker:
+    """All looks at once as a 4 x 2 grid that docks to the overlay window, each tile a small result
+    in its own look, with its direct key and a mark on the active one. One click or one key chooses
+    a look. The frame takes the colours and the title font of the active look. It stands BRIDGE px
+    off the overlay, and two bridges with clamps cross that gap to the overlay's edge. The windows
+    belong to the hidden app root, not to a look, so they survive every look switch, also the
+    fallback to Classic.
+
+    Unlike the overlay the grid takes clicks (it is the only window of the tool that does), but like
     every window of the tool it never activates: the game keeps the keyboard and the foreground.
+    The bridges are a window of their own, click-through like the overlay, and the gap around them
+    is its transparent colour: no click that belongs to the game ever lands on them.
 
     looks: [(key, title, preview, key_label)]; preview from skins.preview(), key_label "" if the
     look has no direct key. on_pick(key) runs on a click on a tile."""
-    STRIP_W, TILE_H, CARD_H, GAP, HEAD, FOOT = 112, 118, 88, 12, 40, 30
-    EDGE = 8                      # room to the sides of the work area
-    BOTTOM = 16                   # room above the bottom of the work area (above the taskbar)
-    MIN_COLS = 4                  # narrower than four tiles, the title and the key hint no longer fit
-    MIN_W = MIN_COLS * STRIP_W + (MIN_COLS + 1) * GAP
+    TILE_W, TILE_H, CARD_H, GAP, HEAD, FOOT = 150, 118, 88, 12, 40, 30
+    HEAD2, FOOT2 = 56, 44         # two columns: title and "next" in two lines, the footer wraps
+    EDGE = 8                      # room to the edge of the work area
+    BRIDGE = 18                   # gap between the grid and the overlay, crossed by the two bridges
+    GROW = (0.25, 0.5, 0.72, 0.88, 0.97, 1.0)     # opening out of the overlay's edge,
+    GROW_STEP = 28                # one step every 28 ms: done after 140 ms
 
     def __init__(self, tk, app, looks, texts, on_pick=None, on_timeout=None):
         self.tk, self.looks, self.texts = tk, list(looks), texts
+        self.previews = {k: pv for k, _, pv, _ in self.looks}
         self.on_pick, self.on_timeout = on_pick, on_timeout
         self.visible = False
         self.active = None
         self.spot = None
-        self.tiles = {}                       # key -> (x0, y0, x1, y1) of its tile
+        self.work = None
+        self.overlay = None           # (x, y, w, h) of the overlay window it docks to
+        self.attach = None            # where it sits: "l"/"r" beside the overlay, "b" below, "squeeze"
+        self.box = None               # (x, y, w, h) on the screen
+        self.tiles = {}               # key -> (x0, y0, x1, y1) of its tile
+        self.bars = []                # where the bridges cross, along the edge facing the overlay
         self.job = None
-        self.cols = len(self.looks)
+        self.grow_jobs = []
+        self.cols = min(4, len(self.looks))
         self.w, self.h = self._size(self.cols)
         self.root = tk.Toplevel(app)
         r = self.root
@@ -1653,88 +1708,299 @@ class LookPicker:
         self.cv.bind("<Button-1>", self._click)
         r.withdraw()
         r.update_idletasks()
+        # the bridges: their own window, click-through, transparent around the bars
+        self.bridge = b = tk.Toplevel(app)
+        b.overrideredirect(True)
+        b.attributes("-topmost", True)
+        try:
+            b.attributes("-transparentcolor", BRIDGE_KEY)      # Windows only; set before Tk shows it
+        except Exception:
+            pass
+        self.bcv = tk.Canvas(b, width=self.BRIDGE, height=self.h, bg=BRIDGE_KEY, highlightthickness=0)
+        self.bcv.pack()
+        # map it once while it is still all transparent colour, so Windows creates the outer frame and
+        # it is click-through and never activates before the first bar is drawn
+        b.update_idletasks()
+        no_focus(b)
+        b.withdraw()
+        b.update_idletasks()
 
     # --- geometry --------------------------------------------------------------
     @classmethod
-    def one_row_width(cls, n):
-        """Narrowest work area that holds n tiles in one row."""
-        return n * cls.STRIP_W + (n + 1) * cls.GAP + 2 * cls.EDGE
+    def _bands(cls, cols):
+        """Height of the title band and the footer: wider than two columns, both fit one line."""
+        return (cls.HEAD, cls.FOOT) if cols > 2 else (cls.HEAD2, cls.FOOT2)
+
+    @classmethod
+    def _size_for(cls, n, cols):
+        rows = (n + cols - 1) // cols
+        head, foot = cls._bands(cols)
+        return cols * cls.TILE_W + (cols + 1) * cls.GAP, head + rows * (cls.TILE_H + cls.GAP) + foot
 
     def _size(self, cols):
-        n = len(self.looks)
-        rows = (n + cols - 1) // cols
-        return cols * self.STRIP_W + (cols + 1) * self.GAP, self.HEAD + rows * (self.TILE_H + self.GAP) + self.FOOT
+        return self._size_for(len(self.looks), cols)
 
-    def _fit(self, room):
-        """Columns for a room this wide: as many as fit, rows filled evenly (8 tiles: 8, else 4 + 4)."""
-        n = len(self.looks)
-        cols = min(n, max(1, (room - 2 * self.EDGE - self.GAP) // (self.STRIP_W + self.GAP)))
-        rows = (n + cols - 1) // cols
-        return (n + rows - 1) // rows
+    @classmethod
+    def dock_width_needed(cls, n, form):
+        """Narrowest work area that holds the form ("grid" 4 x 2, "tall" 2 x 4) beside the widest overlay."""
+        return OVERLAY_MARGIN + PICKER_OVERLAY_W + cls.BRIDGE + cls._size_for(n, 4 if form == "grid" else 2)[0] + cls.EDGE
+
+    @classmethod
+    def dock_height_needed(cls, n):
+        """Lowest work area that holds the 4 x 2 grid below the tallest overlay."""
+        return OVERLAY_MARGIN + PICKER_OVERLAY_H + cls.BRIDGE + cls._size_for(n, 4)[1]
 
     def _tile_box(self, i):
-        x = self.GAP + (i % self.cols) * (self.STRIP_W + self.GAP)
-        y = self.HEAD + (i // self.cols) * (self.TILE_H + self.GAP)
-        return x, y, x + self.STRIP_W, y + self.TILE_H
+        x = self.GAP + (i % self.cols) * (self.TILE_W + self.GAP)
+        y = self._bands(self.cols)[0] + (i // self.cols) * (self.TILE_H + self.GAP)
+        return x, y, x + self.TILE_W, y + self.TILE_H
 
     def tile_center(self, key):
         x0, y0, x1, y1 = self.tiles[key]
         return (x0 + x1) // 2, (y0 + y1) // 2
 
-    def place(self, mon, side="r", work=None):
-        """Same screen as the overlay, at the bottom of its work area (above the taskbar), centred.
-        If the overlay in its corner reaches that far down, the strip moves into the room beside it,
-        in two rows if needed. If neither fits, it stays centred and covers part of the overlay."""
+    @staticmethod
+    def default_overlay(mon, side):
+        x = mon["left"] + (mon["width"] - OW - OVERLAY_MARGIN if side == "r" else OVERLAY_MARGIN)
+        return x, mon["top"] + OVERLAY_MARGIN, OW, OH
+
+    def _box(self, cols, attach, rect, side, a):
+        """Position of the picker with `cols` columns at `attach` of the overlay rect, kept inside the work area."""
+        w, h = self._size(cols)
+        ox, oy, ow, oh = rect
+        g = self.BRIDGE
+        if attach == "l":
+            x, y = ox - g - w, oy
+        elif attach == "r":
+            x, y = ox + ow + g, oy
+        else:                                   # below, flush with the overlay's outer edge, which never moves
+            x, y = (ox + ow - w if side == "r" else ox), oy + oh + g
+        if attach != "b":
+            y = max(a["top"], min(y, a["top"] + a["height"] - h))
+        return x, y, w, h
+
+    def _fits(self, box, a):
+        x, y, w, h = box
+        return (a["left"] + self.EDGE <= x and x + w <= a["left"] + a["width"] - self.EDGE
+                and a["top"] <= y and y + h <= a["top"] + a["height"])
+
+    def place(self, mon, side="r", work=None, overlay=None):
+        """Docks to the overlay rect (x, y, w, h) on the overlay's screen: the grid beside it, top edges
+        level, on the side towards the middle of the screen. The form is chosen for the widest and
+        tallest overlay of all looks, so switching looks never changes it: it only follows the inner
+        edge. Too narrow for the grid beside it: 2 x 4 beside it, then the grid below it. Too small
+        for any of these: the same for the actual overlay (its form may then change on a look switch);
+        still too small: inside the work area at the far corner, and then it covers the overlay."""
+        same_screen = self.spot is not None and self.spot[0] == mon
         self.spot = (mon, side)
-        a = work or work_area(mon)
-        ox0 = mon["left"] + (mon["width"] - PICKER_OVERLAY_ROOM if side == "r" else 0)
-        ox1, oy1 = ox0 + PICKER_OVERLAY_ROOM, mon["top"] + PICKER_OVERLAY_DEPTH
-        rooms = [(a["left"], a["left"] + a["width"])]
-        if side == "r":
-            rooms.append((a["left"], min(a["left"] + a["width"], ox0)))
+        a = self.work = work or (self.work if same_screen and self.work else work_area(mon))
+        rect = overlay or self.overlay or self.default_overlay(mon, side)
+        self.overlay = rect
+        ox, oy, ow, oh = rect
+        outer = ox + ow if side == "r" else ox
+        widest = (outer - PICKER_OVERLAY_W if side == "r" else outer, oy, PICKER_OVERLAY_W, PICKER_OVERLAY_H)
+        beside = "l" if side == "r" else "r"
+        n = len(self.looks)
+        grid, tall = min(4, n), min(2, n)
+        forms = ((grid, beside), (tall, beside), (grid, "b"))
+        # first for the widest overlay (the form then survives every look switch), then for the actual one
+        fitting = [f for f in forms if self._fits(self._box(f[0], f[1], widest, side, a), a)] or \
+                  [f for f in forms if self._fits(self._box(f[0], f[1], rect, side, a), a)]
+        if fitting:
+            cols, attach = fitting[0]
+            box = self._box(cols, attach, rect, side, a)
         else:
-            rooms.append((max(a["left"], ox1), a["left"] + a["width"]))
-        spots = []
-        for x0, x1 in rooms:
-            cols = self._fit(x1 - x0)
+            attach = "squeeze"
+            cols = grid if self._size(grid)[0] <= a["width"] or self._size(tall)[1] > a["height"] else tall
             w, h = self._size(cols)
-            x = max(a["left"], x0 + (x1 - x0 - w) // 2)
-            y = max(a["top"], a["top"] + a["height"] - h - self.BOTTOM)
-            spots.append((cols, w, h, x, y))
-            clear = not (x < ox1 and ox0 < x + w and y < oy1)
-            fits = w <= x1 - x0 and h <= a["height"]
-            if clear and fits and cols >= min(self.MIN_COLS, len(self.looks)):
-                break
-        else:
-            spots = spots[:1]
-        cols, w, h, x, y = spots[-1]
-        if (cols, w, h) != (self.cols, self.w, self.h):
-            self.cols, self.w, self.h = cols, w, h
-            self.cv.config(width=w, height=h)
+            x = a["left"] + max(0, min(self.EDGE, a["width"] - w)) if side == "r" else a["left"] + max(0, a["width"] - w - self.EDGE)
+            box = (x, a["top"] + max(0, a["height"] - h), w, h)
+        self.attach = attach
+        if cols != self.cols:
+            self.cols = cols
+            self.w, self.h = self._size(cols)
+            self.cv.config(width=self.w, height=self.h)
             if self.visible:
                 self._draw()
+        elif self.visible and box[2:] != (self.w, self.h):
+            self._draw()
+        self.box = box
+        self._bars()
+        if self.visible:
+            self._stop_grow()
+            self._set(box)
+            self._draw_link()
+            self._show_bridge()
+
+    def follow(self, overlay):
+        """The overlay window moved or changed its size (look switch, other view, other screen)."""
+        if self.spot is not None and overlay != self.overlay:
+            self.place(self.spot[0], self.spot[1], self.work, overlay)
+
+    def _set(self, box):
+        x, y, w, h = box
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
 
+    def bridge_box(self):
+        """(x, y, w, h) of the bridge window: exactly the gap between the grid and the overlay."""
+        if self.attach not in ("l", "r", "b") or not self.box or not self.overlay:
+            return None
+        x, y, w, h = self.box
+        ox, oy, ow, oh = self.overlay
+        g = self.BRIDGE
+        if self.attach == "l":
+            return ox - g, y, g, h
+        if self.attach == "r":
+            return ox + ow, y, g, h
+        return x, oy + oh, w, g
+
+    def _bars(self):
+        """Where the two bridges cross, measured along the grid's edge that faces the overlay: by the
+        title band and by the footer, but always where the overlay is (a short screen hint pulls the
+        lower one up; with very little shared edge both meet in the middle)."""
+        if self.attach not in ("l", "r", "b") or not self.box or not self.overlay:
+            self.bars = []
+            return
+        x, y, w, h = self.box
+        ox, oy, ow, oh = self.overlay
+        head, foot = self._bands(self.cols)
+        if self.attach == "b":
+            lo, hi = max(x, ox) - x + 24, min(x + w, ox + ow) - x - 24
+            want = (lo + 16, hi - 16)
+        else:
+            lo, hi = max(y, oy) - y + 14, min(y + h, oy + oh) - y - 14
+            want = (head // 2, h - foot // 2)
+        if hi - lo < 24:
+            mid = (lo + hi) // 2
+            self.bars = [mid, mid]
+            return
+        self.bars = [max(lo, min(hi, v)) for v in want]
+
+    def _show_bridge(self):
+        box = self.bridge_box()
+        if not box:
+            self.bridge.withdraw()
+            return
+        x, y, w, h = box
+        self.bcv.config(width=w, height=h)
+        self._draw_bridge(w, h)
+        self.bridge.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        no_focus(self.bridge)                     # click-through, never focused: before it shows (the frame
+        self.bridge.deiconify()                   # exists since __init__) and again after, should Windows
+        self.bridge.attributes("-topmost", True)  # have made a new one
+        no_focus(self.bridge)
+
+    def _grow(self):
+        """Opens out of the bridges: the bridges stand at once, the grid's edge at them stays where it is."""
+        x, y, w, h = self.box
+        att = self.attach
+
+        def frame(f):
+            if att == "l":
+                cw = max(1, int(w * f)); return x + w - cw, y, cw, h
+            if att == "r":
+                return x, y, max(1, int(w * f)), h
+            return x, y, w, max(1, int(h * f))
+
+        if att == "squeeze":
+            self._set(self.box)
+            return
+        self._set(frame(self.GROW[0]))
+        for i, f in enumerate(self.GROW[1:]):
+            self.grow_jobs.append(self.root.after((i + 1) * self.GROW_STEP, self._grow_step, frame(f)))
+
+    def _grow_step(self, box):
+        try:
+            self._set(box)
+        except Exception:
+            pass
+
+    def _stop_grow(self):
+        for j in self.grow_jobs:
+            try:
+                self.root.after_cancel(j)
+            except Exception:
+                pass
+        self.grow_jobs = []
+
     # --- drawing ---------------------------------------------------------------
+    def _pv(self):
+        return self.previews.get(self.active) or {"bg": BG, "panel": PANEL, "line": LINE, "accent": CYAN,
+                                                  "text": WHITE, "muted": DIM, "name_font": ("Consolas", "bold")}
+
     def _draw(self):
-        c, t = self.cv, self.texts
+        c, t, pv = self.cv, self.texts, self._pv()
         c.delete("all")
         w, h = self.w, self.h
-        c.create_rectangle(1, 1, w - 2, h - 2, outline=LINE, width=1, fill=BG)
+        acc = pv["accent"]
+        c.create_rectangle(1, 1, w - 2, h - 2, outline=pv["line"], width=1, fill=pv["bg"], tags="frame")
+        # corner marks on all four corners: the grid is a panel of its own, the bridges join it
         L = 18
-        for (x, y, dx, dy) in ((2, 2, 1, 1), (w - 3, 2, -1, 1), (2, h - 3, 1, -1), (w - 3, h - 3, -1, -1)):
-            c.create_line(x, y, x + dx * L, y, fill=CYAN, width=2)
-            c.create_line(x, y, x, y + dy * L, fill=CYAN, width=2)
-        c.create_text(16, 20, anchor="w", text=t.get("title", "LOOK"), fill=CYAN, font=("Consolas", 11, "bold"))
-        c.create_text(w - 16, 20, anchor="e", text=t.get("next", ""), fill=DIM, font=("Consolas", 8))
-        c.create_line(12, 34, w - 12, 34, fill=LINE)
+        corners = {"tl": (2, 2, 1, 1), "tr": (w - 3, 2, -1, 1), "bl": (2, h - 3, 1, -1), "br": (w - 3, h - 3, -1, -1)}
+        for name, (x, y, dx, dy) in corners.items():
+            c.create_line(x, y, x + dx * L, y, fill=acc, width=2)
+            c.create_line(x, y, x, y + dy * L, fill=acc, width=2)
+        self._link(acc, pv)
+        head, foot = self._bands(self.cols)
+        tx, rx = 16, w - 16
+        c.create_text(tx, 20, anchor="w", text=t.get("title", "LOOK"), fill=acc,
+                      font=self._font(pv["name_font"], 11), tags="frame")
+        if head == self.HEAD:
+            c.create_text(rx, 20, anchor="e", text=t.get("next", ""), fill=pv.get("muted", DIM), font=("Consolas", 8))
+        else:
+            c.create_text(tx, 38, anchor="w", text=t.get("next", ""), fill=pv.get("muted", DIM), font=("Consolas", 8))
+        c.create_line(12, head - 6, w - 12, head - 6, fill=pv["line"])
         self.tiles = {}
-        for i, (key, title, pv, label) in enumerate(self.looks):
+        for i, (key, title, tpv, label) in enumerate(self.looks):
             box = self._tile_box(i)
             self.tiles[key] = box
-            self._tile(box, key, title, pv, label)
-        c.create_line(12, h - self.FOOT, w - 12, h - self.FOOT, fill=LINE)
-        c.create_text(16, h - self.FOOT // 2, anchor="w", text=t.get("hint", ""), fill=DIM, font=("Consolas", 8))
+            self._tile(box, key, title, tpv, label, pv)
+        c.create_line(12, h - foot, w - 12, h - foot, fill=pv["line"])
+        c.create_text(tx, h - foot // 2, anchor="w", text=t.get("hint", ""), fill=pv.get("muted", DIM),
+                      font=("Consolas", 8), width=rx - tx)
+
+    def _link(self, acc, pv):
+        """Where the bridges meet the grid: an accent line along its edge facing the overlay, from one
+        bridge to the other, and the bridges' ends."""
+        c, w, h = self.cv, self.w, self.h
+        if len(self.bars) != 2:
+            return
+        a, b = self.bars
+        if self.attach in ("l", "r"):
+            x = w - 1 if self.attach == "l" else 1
+            c.create_line(x, a, x, b, fill=acc, width=2, tags="link")
+            for y in self.bars:
+                c.create_rectangle(min(x, x + (-2 if self.attach == "l" else 2)), y - 4, max(x, x + (-2 if self.attach == "l" else 2)),
+                                   y + 4, fill=pv["bg"], outline=pv["line"], tags="link")
+                c.create_line(x - (2 if self.attach == "l" else 0), y, x + (0 if self.attach == "l" else 2), y,
+                              fill=acc, width=2, tags="link")
+        elif self.attach == "b":
+            c.create_line(a, 1, b, 1, fill=acc, width=2, tags="link")
+
+    def _draw_link(self):
+        """Only the join again (after the overlay moved or changed its height), not the whole grid."""
+        self.cv.delete("link")
+        pv = self._pv()
+        self._link(pv["accent"], pv)
+
+    def _draw_bridge(self, w, h):
+        """The two bridges across the gap, each with a clamp on the overlay's edge; the rest of the
+        window is the transparent colour."""
+        c, pv = self.bcv, self._pv()
+        acc = pv["accent"]
+        c.delete("all")
+        for v in self.bars:
+            if self.attach in ("l", "r"):
+                c.create_rectangle(-2, v - 4, w + 1, v + 4, fill=pv["bg"], outline=pv["line"])
+                c.create_line(0, v, w, v, fill=acc, width=2)
+                cx = w - 2 if self.attach == "l" else 1         # the overlay's edge
+                c.create_line(cx, v - 12, cx, v + 12, fill=acc, width=3)
+            else:
+                c.create_rectangle(v - 4, -2, v + 4, h + 1, fill=pv["bg"], outline=pv["line"])
+                c.create_line(v, 0, v, h, fill=acc, width=2)
+                c.create_line(v - 12, 1, v + 12, 1, fill=acc, width=3)
+            if self.bars[0] == self.bars[1]:
+                break
 
     def _font(self, pair, size):
         family, weight = pair
@@ -1763,43 +2029,54 @@ class LookPicker:
         if pv.get("ring"):
             c.create_oval(cx - 5, cy - 5, cx + 7, cy + 7, outline=pv["accent"], width=1)
 
-    def _tile(self, box, key, title, pv, label):
+    def _tile(self, box, key, title, pv, label, frame):
         c = self.cv
         x0, y0, x1, y1 = box
         on = key == self.active
-        self._card(x0, y0, x1, y0 + self.CARD_H, title, pv, 10, 18, grid=False)
+        acc = frame["accent"]
+        self._card(x0, y0, x1, y0 + self.CARD_H, title, pv, 10, 18)
         ly = y0 + self.CARD_H + (self.TILE_H - self.CARD_H) // 2
-        c.create_rectangle(x0, y0 + self.CARD_H, x1, y1, fill=PANEL if on else BG, outline="")
+        c.create_rectangle(x0, y0 + self.CARD_H, x1, y1, fill=frame["panel"] if on else frame["bg"], outline="")
         if label:
-            c.create_text(x0 + 6, ly, anchor="w", text=label, fill=CYAN if on else WHITE, font=("Consolas", 8, "bold"))
+            c.create_text(x0 + 6, ly, anchor="w", text=label, fill=acc if on else frame["text"],
+                          font=("Consolas", 8, "bold"))
         if on:
-            c.create_text(x1 - 6, ly, anchor="e", text=self.texts.get("active", "ACTIVE"), fill=CYAN,
+            c.create_text(x1 - 6, ly, anchor="e", text=self.texts.get("active", "ACTIVE"), fill=acc,
                           font=("Consolas", 7, "bold"))
         c.create_rectangle(x0 - (2 if on else 0), y0 - (2 if on else 0), x1 + (2 if on else 0), y1 + (2 if on else 0),
-                           outline=CYAN if on else LINE, width=2 if on else 1)
+                           outline=acc if on else frame["line"], width=2 if on else 1)
 
     # --- showing ---------------------------------------------------------------
-    def show(self, mon, side, active, work=None):
+    def show(self, mon, side, active, work=None, overlay=None):
         self.active = active
-        self.place(mon, side, work)
+        self.place(mon, side, work, overlay)
         self._draw()
+        self._show_bridge()                       # the bridges stand at once, the grid opens out of them
         self.root.deiconify()
         self.root.attributes("-topmost", True)
+        self.visible = True
+        try:
+            self._grow()
+        except Exception:
+            self._stop_grow()
+            self._set(self.box)
         no_focus(self.root, click_through=False)      # the window frame exists once shown
         for ms in (30, 150):                          # and again, should Windows create it a moment later
             self.root.after(ms, self._styles)
-        self.visible = True
         self.touch()
 
     def _styles(self):
         if self.visible:
             no_focus(self.root, click_through=False)
+            if self.bridge_box():
+                no_focus(self.bridge)
 
     def set_active(self, key):
         if key != self.active:
             self.active = key
             if self.visible:
                 self._draw()
+                self._show_bridge()
 
     def touch(self):
         """An input: the picker stays open PICKER_SECONDS from now."""
@@ -1824,15 +2101,18 @@ class LookPicker:
             except Exception:
                 pass
         self.job = None
+        self._stop_grow()
         self.visible = False
         self.root.withdraw()
+        self.bridge.withdraw()
 
     def destroy(self):
         self.hide()
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+        for window in (self.bridge, self.root):
+            try:
+                window.destroy()
+            except Exception:
+                pass
 
     def _click(self, event):
         for key, (x0, y0, x1, y1) in self.tiles.items():
@@ -2839,6 +3119,9 @@ def main():
     ov = Looks(tk, app, state["settings"].get("skin", skins.DEFAULT), gate, omon0, volume)
     # a look that fails later (showing a view again, an animation) falls back to Classic: mark it
     ov.on_fallback = lambda key: state.get("picker") is not None and state["picker"].set_active(key)
+    # the look picker stays docked when the overlay moves or changes its size (look switch, other view)
+    ov.on_geometry = lambda rect: (state.get("picker") is not None and state["picker"].visible
+                                   and state["picker"].follow(rect))
     app.report_callback_exception = ov.on_tk_error
     try:
         # Tcl-level background errors would otherwise open a dialog; they only go to the log
@@ -3013,6 +3296,12 @@ def main():
     def picker_closed(why):
         state["picker_open"] = False
         log("Look picker: closed (%s)" % why)
+        if state.pop("picker_menu", False):
+            # the menu was only opened for the picker to dock to; a screen hint must not bring it back
+            state["screen_job"] = state.get("screen_job", 0) + 1
+            if ov.visible and ov.view in ("history", "message"):
+                ov.hide()
+                log("Overlay: hidden (look picker)")
 
     def open_picker():
         # Ctrl+F10: all looks at once; Ctrl+F1..F8 or a click chooses one
@@ -3035,7 +3324,13 @@ def main():
             app.after(100, open_picker)
             return
         state["picker_waits"] = False
-        picker.show(target[0], target[1], ov.key)
+        if not ov.visible:
+            # something to dock to, and the looks are seen on real content at once
+            ov.place(target[0], target[1])
+            show_menu()
+            state["picker_menu"] = True
+            log("Overlay: menu (look picker)")
+        picker.show(target[0], target[1], ov.key, overlay=ov.rect())
         state["picker_open"] = True
         log("Look picker: open")
 
@@ -3104,7 +3399,7 @@ def main():
         if picker_open() and busy.locked() and target[0] == game:
             close_picker("scan")                  # never onto the game screen while it is captured
         elif picker_open():
-            state["picker"].place(target[0], target[1])
+            state["picker"].place(target[0], target[1], overlay=ov.rect())
             state["picker"].touch()
         if screen == "auto":
             sub = tr("screen_auto")

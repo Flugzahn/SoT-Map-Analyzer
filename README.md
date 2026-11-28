@@ -150,23 +150,27 @@ overlay sits on the game screen, it hides while <kbd>F9</kbd> takes the screensh
 ### Looks
 
 The overlay and the intro come in eight looks. Sonar is the default. Press <kbd>Ctrl</kbd>+<kbd>F10</kbd> and
-a strip along the bottom of the overlay's screen shows all of them at once, each with a preview in its own
-colours and fonts and its key. It sits above the taskbar and keeps clear of the overlay where the screen has
-room for both; on screens narrower than 1020 pixels it folds into two rows of four. Pick
+a panel with all of them opens next to the overlay, in a grid of four by two. It stands a few pixels off the
+overlay's edge, top edges level, and two bridges with clamps reach across the gap to hold on to it. Each tile
+is a small result in its own look's colours and fonts, with its key; the panel and the bridges take the colours
+of the look that is active. The panel moves with the overlay to another screen. If nothing was on screen, the
+menu opens with it, so you see the looks on real content, and closes again with it. On screens too narrow for
+the grid beside the overlay (below 1310 pixels) it turns into two columns of four. Pick
 one with a single key, <kbd>Ctrl</kbd>+<kbd>F1</kbd> for the first up to <kbd>Ctrl</kbd>+<kbd>F8</kbd> for the
-eighth, or click it. The new look applies at once and the strip stays open, so you can try the next one;
-<kbd>Ctrl</kbd>+<kbd>F10</kbd> again steps to the next look. <kbd>F10</kbd> closes the strip, and it closes by
+eighth, or click it. The new look applies at once and the panel stays open, so you can try the next one;
+<kbd>Ctrl</kbd>+<kbd>F10</kbd> again steps to the next look. <kbd>F10</kbd> closes the panel, and it closes by
 itself after 8 seconds without a key or click. If the menu or a result was on screen, it is there again in
 the new look. You can also right-click the tray icon and pick a look under **Look**. Your choice is
 remembered; the intro uses it from the next start.
 
-The strip never takes the focus from the game. It is the only window of the tool you can click; the
-<kbd>Ctrl</kbd>+<kbd>F1</kbd> to <kbd>Ctrl</kbd>+<kbd>F8</kbd> keys do nothing while it is closed.
+The panel never takes the focus from the game. It is the only window of the tool you can click; a click on
+the bridges goes through to the game, and the <kbd>Ctrl</kbd>+<kbd>F1</kbd> to <kbd>Ctrl</kbd>+<kbd>F8</kbd>
+keys do nothing while the panel is closed.
 
 <p align="center">
-  <img src="docs/look-picker.png" alt="The look picker: a strip of eight tiles in one row, each with a small result in the colours and fonts of its look, its key from Ctrl+F1 to Ctrl+F8, and the active look Sonar marked" width="800">
+  <img src="docs/look-picker.png" alt="The look picker docked to the left of the F10 menu in the Sonar look: eight tiles in two rows, each a small result in the colours and fonts of its look with its key from Ctrl+F1 to Ctrl+F8, Sonar marked as active, and two cyan bridges across the gap to the menu" width="800">
   <br>
-  <sub>The look picker (<kbd>Ctrl</kbd>+<kbd>F10</kbd>), taken from a screenshot of the running program on Windows.</sub>
+  <sub>The look picker (<kbd>Ctrl</kbd>+<kbd>F10</kbd>) next to the menu, taken from a screenshot of the running program on Windows; the desktop around the two windows is filled in.</sub>
 </p>
  Classic is the original look; it also steps in for the rest of a session if a look ever
 fails. Each look except Classic has its own short sounds: they are off until you tick **Sounds** in
