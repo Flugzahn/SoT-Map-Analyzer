@@ -61,7 +61,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.3"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.4"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (inside the EXE)
@@ -2134,7 +2134,7 @@ def message_box(text, title="SoT Map Analyzer", error=False):
 
 
 MUTEX_NAME = "Local\\SoTMapAnalyzerFlugzahn"
-UPDATE_MUTEX_NAME = MUTEX_NAME + "Update"     # held by the update helper while it swaps
+UPDATE_MUTEX_NAME = MUTEX_NAME + "Update"     # held by the EXE swap helper of versions before 3.3.4
 
 
 def mutex_exists(name):
@@ -2266,22 +2266,39 @@ def install_if_needed():
 # ----------------------------------------------------------------------------
 # Source: releases of UPDATE_REPO on UPDATE_HOST (GitHub or a server with a compatible
 # release API /api/v1, both return the same JSON). The release needs the asset
-#   SoT-Map-Analyzer.exe          the new EXE
+#   SoT-Map-Analyzer-Setup.exe    the installer of the new version
 # and its SHA256 from one of these, in this order:
 #   1. the asset's "digest" field ("sha256:<64 hex>", GitHub computes it on upload)
-#   2. the asset SoT-Map-Analyzer.exe.sha256 (written by build_exe.bat; for servers
-#      without "digest")
+#   2. the asset SoT-Map-Analyzer-Setup.exe.sha256 (for servers without "digest")
 # A digest with another algorithm or the wrong length counts as missing. If both are
 # there, they must agree. If there is no valid hash or the download does not match it,
-# nothing is updated. Every error (including no internet, WinError 10013) only goes to
+# nothing is installed. Every error (including no internet, WinError 10013) only goes to
 # the log, the tool keeps running.
-UPDATE_EXE = APP_NAME + ".exe"
-UPDATE_SHA = UPDATE_EXE + ".sha256"
+#
+# The verified installer runs silently (installer_command). It closes this tool, replaces
+# the EXE and starts the tool again; the setup's own code does that (installer/setup.iss).
+# Between the check and the start the file is opened so that nobody can change, rename or
+# delete it, and it is hashed a second time through that handle (launch_installer). The
+# handle stays open until this tool exits. The next start deletes the downloaded file.
+# Each attempt is remembered in update-attempt.json: a version whose installer did not
+# lead to that version is tried again after 24 hours at the earliest, a newer one at once.
+UPDATE_SETUP = APP_NAME + "-Setup.exe"
+UPDATE_SHA = UPDATE_SETUP + ".sha256"
 UPDATE_MAX_BYTES = 300 * 1024 * 1024
-UPDATE_PART = os.path.join(INSTALL_DIR, "update.exe.part")
-UPDATE_NEW = os.path.join(INSTALL_DIR, "update.exe")
-INSTALLED_EXE = os.path.join(INSTALL_DIR, UPDATE_EXE)
-OLD_EXE = os.path.join(INSTALL_DIR, APP_NAME + ".old.exe")
+UPDATE_RETRY_SECONDS = 24 * 3600
+UPDATE_PART = os.path.join(INSTALL_DIR, "update-setup.exe.part")
+UPDATE_NEW = os.path.join(INSTALL_DIR, "update-setup.exe")
+UPDATE_LOG = os.path.join(INSTALL_DIR, "update-setup.log")
+UPDATE_STATE = os.path.join(INSTALL_DIR, "update-attempt.json")
+INSTALLED_EXE = os.path.join(INSTALL_DIR, APP_NAME + ".exe")
+OLD_EXE = os.path.join(INSTALL_DIR, APP_NAME + ".old.exe")       # backup of the updater before 3.3.4
+# deleted on every start: this updater's download and the files of the EXE swap before 3.3.4
+UPDATE_LEFTOVERS = (UPDATE_PART, UPDATE_NEW, os.path.join(INSTALL_DIR, "update.exe.part"),
+                    os.path.join(INSTALL_DIR, "update.exe"), OLD_EXE)
+
+
+def _now():
+    return time.time()
 
 
 def parse_version(text):
@@ -2307,21 +2324,21 @@ def release_api_url(host=None, repo=None):
 
 
 def pick_release_assets(release, repo=None, host=None):
-    """Finds EXE and SHA256 file in the release. Only download links of exactly this repo count.
-    Two assets of this repo with the same name make it ambiguous: then neither is used."""
+    """Finds the setup and its SHA256 file in the release. Only download links of exactly this
+    repo count. Two assets of this repo with the same name make it ambiguous: then neither is used."""
     prefix = "%s/%s/releases/download/" % ((host or UPDATE_HOST).rstrip("/"), repo or UPDATE_REPO)
-    exe, sha = [], []
+    setup, sha = [], []
     for a in release.get("assets") or []:
         url = a.get("browser_download_url") or ""
         if not url.startswith(prefix):
             continue
-        if a.get("name") == UPDATE_EXE:
-            exe.append(a)
+        if a.get("name") == UPDATE_SETUP:
+            setup.append(a)
         elif a.get("name") == UPDATE_SHA:
             sha.append(a)
-    if len(exe) > 1 or len(sha) > 1:
+    if len(setup) > 1 or len(sha) > 1:
         return None, None
-    return (exe[0] if exe else None), (sha[0] if sha else None)
+    return (setup[0] if setup else None), (sha[0] if sha else None)
 
 
 def parse_sha256(text):
@@ -2344,34 +2361,101 @@ def parse_digest(value):
     return None
 
 
+def _is_sha256_hex(h):
+    return isinstance(h, str) and len(h) == 64 and all(c in "0123456789abcdef" for c in h)
+
+
+def _sleep(seconds):
+    time.sleep(seconds)
+
+
+def remove_update_leftovers(tries=6, pause=5):
+    """Deletes the leftovers. A file still in use (the setup that restarted the tool is just
+    finishing) is tried again for up to 30 s, then left for the next start."""
+    for k in range(tries):
+        left = []
+        for f in UPDATE_LEFTOVERS:
+            try:
+                if os.path.exists(f):
+                    os.remove(f)
+            except Exception:
+                left.append(f)
+        if not left or k == tries - 1:
+            return
+        _sleep(pause)
+
+
+def read_update_attempt():
+    """{"tag": ..., "at": seconds} of the last installer start, or None."""
+    try:
+        with open(UPDATE_STATE, encoding="utf-8") as f:
+            d = json.load(f)
+        at = d.get("at") if isinstance(d, dict) else None
+        # a plain number of seconds in a sane range; anything else (true, NaN, inf, huge) counts as no record
+        if isinstance(d.get("tag"), str) and isinstance(at, (int, float)) and not isinstance(at, bool) \
+                and 0 < at < 1e11:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def write_update_attempt(tag):
+    tmp = UPDATE_STATE + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"tag": tag, "at": _now()}, f)
+    os.replace(tmp, UPDATE_STATE)
+
+
+def clear_update_attempt():
+    try:
+        os.remove(UPDATE_STATE)
+    except Exception:
+        pass
+
+
+def attempt_blocks(tag, attempt, now):
+    """True if the installer of exactly this tag was started less than 24 hours ago (and the tool
+    still runs an older version, so it did not work). A clock set back does not block."""
+    if not attempt or attempt.get("tag") != tag:
+        return False
+    age = now - attempt["at"]
+    return 0 <= age < UPDATE_RETRY_SECONDS
+
+
 def check_for_update():
-    """Checks, downloads and verifies. Returns (tag, path) of a finished update.exe or None."""
+    """Checks, downloads and verifies the setup. Returns (tag, path, sha256) of a finished
+    update-setup.exe or None. Never starts anything."""
     if not (FROZEN and UPDATE_CHECK and UPDATE_REPO and UPDATE_HOST.startswith("https://")):
         return None
     if os.path.normcase(os.path.abspath(sys.executable)) != os.path.normcase(os.path.abspath(INSTALLED_EXE)):
-        return None                                    # only the installed copy replaces itself
-    for f in (UPDATE_PART, UPDATE_NEW, OLD_EXE):       # leftovers of an earlier attempt
-        try:
-            if os.path.exists(f):
-                os.remove(f)
-        except Exception:
-            pass
+        return None                                    # only the installed copy updates itself
+    remove_update_leftovers()                          # leftovers of an earlier attempt
+    cur = parse_version(APP_VERSION)
+    attempt = read_update_attempt()
+    if attempt and cur is not None and (parse_version(attempt["tag"]) or (0,)) <= cur:
+        clear_update_attempt()                         # that update worked (or is outdated)
+        attempt = None
     with _http_get(release_api_url()) as r:
         release = json.loads(r.read().decode("utf-8"))
     tag = release.get("tag_name") or ""
-    new, cur = parse_version(tag), parse_version(APP_VERSION)
+    new = parse_version(tag)
     if new is None or cur is None or new <= cur:
         log("Update: up to date (%s, latest release %s)" % (APP_VERSION, tag or "-"))
         return None
-    exe, sha = pick_release_assets(release)
-    if not exe:
-        log("Update %s: EXE missing in the release, skipped" % tag)
+    if attempt_blocks(tag, attempt, _now()):
+        log("Update %s: the installer was started less than 24 h ago without success (see %s), skipped"
+            % (tag, os.path.basename(UPDATE_LOG)))
         return None
-    want = parse_digest(exe.get("digest"))
+    setup, sha = pick_release_assets(release)
+    if not setup:
+        log("Update %s: %s missing in the release, skipped" % (tag, UPDATE_SETUP))
+        return None
+    want = parse_digest(setup.get("digest"))
     if not want and not sha:
-        log("Update %s: no SHA256 for the EXE in the release (digest or .sha256), skipped" % tag)
+        log("Update %s: no SHA256 for the setup in the release (digest or .sha256), skipped" % tag)
         return None
-    size = int(exe.get("size") or 0)
+    size = int(setup.get("size") or 0)
     if not 0 < size <= UPDATE_MAX_BYTES:
         log("Update %s: implausible size %s, skipped" % (tag, size))
         return None
@@ -2387,7 +2471,7 @@ def check_for_update():
         want = from_file
     log("Update: downloading %s (%d bytes)" % (tag, size))
     h, got = hashlib.sha256(), 0
-    with _http_get(exe["browser_download_url"], timeout=60) as r, open(UPDATE_PART, "wb") as f:
+    with _http_get(setup["browser_download_url"], timeout=60) as r, open(UPDATE_PART, "wb") as f:
         while True:
             chunk = r.read(1 << 16)
             if not chunk:
@@ -2400,74 +2484,81 @@ def check_for_update():
     if got != size or h.hexdigest() != want:
         os.remove(UPDATE_PART)
         log("Update %s: download does not match (size %d/%d, hash %s), discarded"
-            % (tag, got, size, "ok" if h.hexdigest() == want else "falsch"))
+            % (tag, got, size, "ok" if h.hexdigest() == want else "wrong"))
         return None
     os.replace(UPDATE_PART, UPDATE_NEW)
     log("Update %s downloaded and verified" % tag)
-    return tag, UPDATE_NEW
+    return tag, UPDATE_NEW, want
+
+
+def installer_command(setup):
+    """The silent setup run, a fixed list (no shell). The setup always installs to
+    %LOCALAPPDATA%\\SoT-Map-Analyzer (setup.iss: DisableDirPage, UsePreviousAppDir=no), so no
+    /DIR. !desktopicon: an update never creates a desktop shortcut; one that exists stays."""
+    return [setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
+            "/MERGETASKS=!desktopicon", "/LOG=" + UPDATE_LOG]
+
+
+def _open_locked(path):
+    """Windows: opens the file for reading so that other handles may read it (Windows needs that
+    to run it) but nobody may write, rename or delete it while the handle is open. Raises on
+    every other system: there the updater never starts anything."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as w
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = w.HANDLE
+    k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+    # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    h = k.CreateFileW(path, 0x80000000, 0x00000001, None, 3, 0x80, None)
+    if not h or h == w.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), "cannot open %s exclusively" % path)
+    return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | getattr(os, "O_BINARY", 0)), "rb")
+
+
+def launch_installer(tag, path, want):
+    """Starts the verified setup silently, detached from this process. Returns (process, handle)
+    or None; the caller keeps the handle open until the tool exits. Starts nothing unless the
+    file is exactly UPDATE_NEW and hashes to want once more through the locked handle."""
+    if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(UPDATE_NEW)):
+        log("Update %s: refused to start a setup outside the program folder" % tag)
+        return None
+    if not _is_sha256_hex(want):
+        log("Update %s: no valid SHA256 to check the setup against, not started" % tag)
+        return None
+    try:
+        f = _open_locked(path)
+    except Exception as e:
+        log("Update %s: setup could not be locked (%s), not started" % (tag, e))
+        return None
+    try:
+        h = hashlib.sha256()
+        while True:
+            chunk = f.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+        if h.hexdigest() != want:
+            f.close()
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            log("Update %s: setup changed after the download, deleted and not started" % tag)
+            return None
+        write_update_attempt(tag)
+        p = subprocess.Popen(installer_command(path), cwd=INSTALL_DIR, close_fds=True, env=restart_env(),
+                             creationflags=0x00000008 | 0x00000200)    # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    except Exception as e:
+        f.close()
+        log("Update %s: setup not started: %s" % (tag, e))
+        return None
+    log("Update %s: setup started silently (log: %s)" % (tag, UPDATE_LOG))
+    return p, f
 
 
 def _ps_quote(s):
     return "'" + s.replace("'", "''") + "'"
-
-
-def swap_script(pids, new, target, old, workdir, logfile, mutex_name=None):
-    """PowerShell script that swaps the EXE and restarts it after this program has exited.
-    With onefile EXEs the bootloader parent process holds the file, so wait for it too.
-    The backup (.old.exe) is only deleted while the target EXE still exists."""
-    mutex_name = mutex_name or UPDATE_MUTEX_NAME
-    return "\n".join([
-        "$m=New-Object System.Threading.Mutex($false, %s)" % _ps_quote(mutex_name),
-        "foreach($i in @(%s)){ try{ Wait-Process -Id $i -Timeout 30 -ErrorAction SilentlyContinue }catch{} }"
-        % ",".join(str(int(p)) for p in pids),
-        "$n=%s; $t=%s; $o=%s; $l=%s" % (_ps_quote(new), _ps_quote(target), _ps_quote(old), _ps_quote(logfile)),
-        "$ErrorActionPreference='Stop'",
-        "$moved=$false; $ok=$false; $note=''",
-        "# 1. move the old EXE aside",
-        "for($k=0; $k -lt 40 -and -not $moved; $k++){",
-        "  try{",
-        "    if(Test-Path -LiteralPath $t){",
-        "      if(Test-Path -LiteralPath $o){ Remove-Item -LiteralPath $o -Force }",
-        "      Move-Item -LiteralPath $t -Destination $o -Force",
-        "    }",
-        "    $moved=$true",
-        "  } catch { Start-Sleep -Milliseconds 500 }",
-        "}",
-        "# 2. put the new EXE in place",
-        "if($moved){",
-        "  for($k=0; $k -lt 40 -and -not $ok; $k++){",
-        "    try{ Move-Item -LiteralPath $n -Destination $t -Force; $ok=$true } catch { Start-Sleep -Milliseconds 500 }",
-        "  }",
-        "  # 3. otherwise restore the backup",
-        "  if(-not $ok){",
-        "    for($k=0; $k -lt 40 -and -not (Test-Path -LiteralPath $t); $k++){",
-        "      try{ Move-Item -LiteralPath $o -Destination $t -Force } catch { Start-Sleep -Milliseconds 500 }",
-        "    }",
-        "  }",
-        "}",
-        "if($ok){ $note='ok' } elseif(Test-Path -LiteralPath $t){ $note='failed, old version kept' }"
-        " else { $note='failed, EXE missing - backup is next to it as .old.exe' }",
-        "try{ Add-Content -LiteralPath $l -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  Update swap: ' + $note) }catch{}",
-        "$env:PYINSTALLER_RESET_ENVIRONMENT='1'",
-        "try{ $m.Dispose() }catch{}",
-        "if(Test-Path -LiteralPath $t){ Start-Process -FilePath $t -WorkingDirectory %s }" % _ps_quote(workdir),
-    ])
-
-
-def launch_swap():
-    """Starts the swap invisibly. The program must exit afterwards."""
-    pids = [os.getpid()]
-    try:
-        ppid = os.getppid()
-        if ppid:
-            pids.append(ppid)
-    except Exception:
-        pass
-    script = swap_script(pids, UPDATE_NEW, INSTALLED_EXE, OLD_EXE, INSTALL_DIR, LOG_FILE)
-    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                      "-EncodedCommand", enc], cwd=INSTALL_DIR, close_fds=True, env=restart_env(),
-                     creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
 
 
 # ----------------------------------------------------------------------------
@@ -3173,28 +3264,30 @@ def main():
         try:
             found = check_for_update()
             if found:
-                events.put(("update", found[0]))
+                events.put(("update",) + tuple(found))
         except Exception as e:
             log("Update check failed: %s" % e)
 
-    def install_update():
+    def install_update(found):
         if not busy.acquire(False):          # let a running scan finish first
-            app.after(300, install_update)
+            app.after(300, install_update, found)
             return
-        try:
-            launch_swap()
-        except Exception as e:
+        started = launch_installer(*found)
+        if not started:
             busy.release()
-            log("Update swap not started: %s" % e)
             return
-        wait_for_helper(time.time() + 10)
+        proc, handle = started
+        state["update_lock"] = handle        # the setup file stays locked until this process ends
+        threading.Thread(target=watch_installer, args=(found[0], proc), daemon=True).start()
 
-    def wait_for_helper(deadline):
-        # Only exit once the helper holds its mutex, otherwise a double-click could start in between
-        if mutex_exists(UPDATE_MUTEX_NAME) or time.time() > deadline:
-            events.put(("quit", "update"))
-        else:
-            app.after(100, wait_for_helper, deadline)
+    def watch_installer(tag, proc):
+        # The setup closes this tool before it replaces the EXE. If it ends while the tool
+        # still runs, it did not get that far: keep running, try again in 24 h at the earliest.
+        try:
+            code = proc.wait()
+        except Exception as e:
+            code = e
+        events.put(("update_failed", tag, code))
 
     def start_scan():
         # F9, in the Tk thread: immediate feedback, then the recognition in the scan thread.
@@ -3592,7 +3685,14 @@ def main():
                     if ov.intro_running():
                         ov.finish_intro(text)
                     ov.show_message("UPDATE", "%s\n%s" % (ev[1], tr("update_restart")), CYAN, kind="update")
-                    app.after(2500, install_update)
+                    app.after(2500, install_update, ev[1:])
+                elif ev[0] == "update_failed":
+                    log("Update %s: setup ended (exit code %s) without closing the analyzer, not installed;"
+                        " next try for this version in 24 h at the earliest" % (ev[1], ev[2]))
+                    lock = state.pop("update_lock", None)
+                    if lock is not None:
+                        lock.close()
+                    busy.release()
                 elif ev[0] == "error":
                     tray.set_state(tr("error"))
                     if ov.intro_running():
