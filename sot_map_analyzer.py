@@ -44,7 +44,8 @@ HOTKEY_QUIT = "shift+f9"
 HOTKEY_LAST = "ctrl+f9"   # show the last result again (no screenshot, no new scan)
 HOTKEY_TOGGLE = "f10"     # show/hide the overlay with the recent scans
 HOTKEY_SCREEN = "shift+f10"   # move the overlay to the next screen (remembered)
-HOTKEY_LOOK = "ctrl+f10"  # switch to the next look (remembered)
+HOTKEY_LOOK = "ctrl+f10"  # open the look picker; while it is open: next look (remembered)
+HOTKEY_PICK = ["ctrl+f%d" % n for n in range(1, 9)]   # while the look picker is open: look 1..8 at once
 HISTORY_SIZE = 5          # number of recent scans kept for this session
 SHOW_INTRO = True         # intro on startup
 MONITOR = 0              # game monitor: 0 = automatic (window "Sea of Thieves", else primary monitor), 1/2/3 = fixed
@@ -60,7 +61,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.0"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.1"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (inside the EXE)
@@ -140,7 +141,11 @@ EN = {
     "menu_look": "Look",
     "menu_sounds": "Sounds",
     "look_title": "LOOK",
-    "look_hint": "Ctrl+F10 = next look",
+    "look_hint": "Ctrl+F10 = choose a look",
+    "picker_title": "CHOOSE LOOK",
+    "picker_hint": "Click or {keys} = choose   F10 = close",
+    "picker_next": "{combo} = next",
+    "picker_active": "ACTIVE",
     "status_game": "game",
     "menu_collect": "Collect screenshots",
     "menu_collect_open": "Open screenshot folder",
@@ -563,9 +568,10 @@ def frame_hwnd(window):
         return 0
 
 
-def no_focus(window):
+def no_focus(window, click_through=True):
     """The window never takes focus from the game and lets clicks through
-    (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)."""
+    (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).
+    click_through=False (look picker): it takes clicks, still without ever activating."""
     try:
         import ctypes
         u = ctypes.windll.user32
@@ -576,7 +582,9 @@ def no_focus(window):
             # intro stayed invisible (only its empty frame was "visible"). Callers repeat this later.
             return
         ex = u.GetWindowLongW(hwnd, -20)
-        u.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20 | 0x08000000 | 0x80)
+        style = ex | 0x80000 | 0x08000000 | 0x80
+        style = style | 0x20 if click_through else style & ~0x20
+        u.SetWindowLongW(hwnd, -20, style)
         if not ex & 0x80000 and _tk_leaves_unlayered(window):
             # Windows does not draw a layered window without attributes. Tk layers a window itself
             # when it has a transparent colour or alpha below 1 (and setting attributes before Tk
@@ -1334,6 +1342,7 @@ class Looks:
         self.spot = (mon, "r")
         self.last = None              # last show_* call that can be shown again: (name, args, kwargs)
         self.intro = None             # running Splash and its end callback
+        self.on_fallback = None       # called with the fallback's key after a look failed (look picker mark)
         if key not in skins.KEYS:
             log("Unknown look %r, using %s" % (key, skins.title(skins.FALLBACK)))
             key = skins.FALLBACK
@@ -1435,6 +1444,8 @@ class Looks:
         self.failed.add(self.key)
         self.end_intro()
         self._replace(self.skins.FALLBACK, replay=True)
+        if self.on_fallback:
+            self.on_fallback(self.key)
         return True
 
     def replay(self, last):
@@ -1568,6 +1579,267 @@ class Looks:
             t = t.tb_next
         if "skins." + self.key in mods:          # an old, replaced look does not count
             self.app.after(0, self.fail, "animation")
+
+
+# ----------------------------------------------------------------------------
+# Look picker (Ctrl+F10)
+# ----------------------------------------------------------------------------
+PICKER_SECONDS = 8            # closes this long after the last input (open, choice, click)
+PICKER_OVERLAY_ROOM = 640     # widest overlay (600 px) and its margin: the picker stays clear of it
+PICKER_OVERLAY_DEPTH = 560    # lowest edge of the tallest overlay (Deep Sea menu, 24 + 522 px) and a margin
+
+
+def work_area(mon):
+    """The part of the monitor that the taskbar and docked bars leave free (same keys as mon).
+    Without Windows, or if Windows cannot tell, the whole monitor."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+        u = ctypes.windll.user32
+        u.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        u.MonitorFromPoint.restype = wintypes.HANDLE
+        pt = wintypes.POINT(mon["left"] + mon["width"] // 2, mon["top"] + mon["height"] // 2)
+        h = u.MonitorFromPoint(pt, 2)                     # MONITOR_DEFAULTTONEAREST
+        u.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]   # HMONITOR is pointer-wide
+        u.GetMonitorInfoW.restype = wintypes.BOOL
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if h and u.GetMonitorInfoW(h, ctypes.byref(mi)):
+            r = mi.rcWork
+            if r.right > r.left and r.bottom > r.top:
+                return {"left": r.left, "top": r.top, "width": r.right - r.left, "height": r.bottom - r.top}
+    except Exception:
+        pass
+    return dict(mon)
+
+
+class LookPicker:
+    """All looks at once in a strip at the bottom of the overlay's screen, each with a small preview
+    in its own colours and fonts, its direct key and a mark on the active one. One click or one key
+    chooses a look. The window belongs to the hidden app root, not to a look, so it survives every
+    look switch, also the fallback to Classic.
+
+    Unlike the overlay it takes clicks (it is the only window of the tool that does), but like
+    every window of the tool it never activates: the game keeps the keyboard and the foreground.
+
+    looks: [(key, title, preview, key_label)]; preview from skins.preview(), key_label "" if the
+    look has no direct key. on_pick(key) runs on a click on a tile."""
+    STRIP_W, TILE_H, CARD_H, GAP, HEAD, FOOT = 112, 118, 88, 12, 40, 30
+    EDGE = 8                      # room to the sides of the work area
+    BOTTOM = 16                   # room above the bottom of the work area (above the taskbar)
+    MIN_COLS = 4                  # narrower than four tiles, the title and the key hint no longer fit
+    MIN_W = MIN_COLS * STRIP_W + (MIN_COLS + 1) * GAP
+
+    def __init__(self, tk, app, looks, texts, on_pick=None, on_timeout=None):
+        self.tk, self.looks, self.texts = tk, list(looks), texts
+        self.on_pick, self.on_timeout = on_pick, on_timeout
+        self.visible = False
+        self.active = None
+        self.spot = None
+        self.tiles = {}                       # key -> (x0, y0, x1, y1) of its tile
+        self.job = None
+        self.cols = len(self.looks)
+        self.w, self.h = self._size(self.cols)
+        self.root = tk.Toplevel(app)
+        r = self.root
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        self.cv = tk.Canvas(r, width=self.w, height=self.h, bg=BG, highlightthickness=0)
+        self.cv.pack()
+        self.cv.bind("<Button-1>", self._click)
+        r.withdraw()
+        r.update_idletasks()
+
+    # --- geometry --------------------------------------------------------------
+    @classmethod
+    def one_row_width(cls, n):
+        """Narrowest work area that holds n tiles in one row."""
+        return n * cls.STRIP_W + (n + 1) * cls.GAP + 2 * cls.EDGE
+
+    def _size(self, cols):
+        n = len(self.looks)
+        rows = (n + cols - 1) // cols
+        return cols * self.STRIP_W + (cols + 1) * self.GAP, self.HEAD + rows * (self.TILE_H + self.GAP) + self.FOOT
+
+    def _fit(self, room):
+        """Columns for a room this wide: as many as fit, rows filled evenly (8 tiles: 8, else 4 + 4)."""
+        n = len(self.looks)
+        cols = min(n, max(1, (room - 2 * self.EDGE - self.GAP) // (self.STRIP_W + self.GAP)))
+        rows = (n + cols - 1) // cols
+        return (n + rows - 1) // rows
+
+    def _tile_box(self, i):
+        x = self.GAP + (i % self.cols) * (self.STRIP_W + self.GAP)
+        y = self.HEAD + (i // self.cols) * (self.TILE_H + self.GAP)
+        return x, y, x + self.STRIP_W, y + self.TILE_H
+
+    def tile_center(self, key):
+        x0, y0, x1, y1 = self.tiles[key]
+        return (x0 + x1) // 2, (y0 + y1) // 2
+
+    def place(self, mon, side="r", work=None):
+        """Same screen as the overlay, at the bottom of its work area (above the taskbar), centred.
+        If the overlay in its corner reaches that far down, the strip moves into the room beside it,
+        in two rows if needed. If neither fits, it stays centred and covers part of the overlay."""
+        self.spot = (mon, side)
+        a = work or work_area(mon)
+        ox0 = mon["left"] + (mon["width"] - PICKER_OVERLAY_ROOM if side == "r" else 0)
+        ox1, oy1 = ox0 + PICKER_OVERLAY_ROOM, mon["top"] + PICKER_OVERLAY_DEPTH
+        rooms = [(a["left"], a["left"] + a["width"])]
+        if side == "r":
+            rooms.append((a["left"], min(a["left"] + a["width"], ox0)))
+        else:
+            rooms.append((max(a["left"], ox1), a["left"] + a["width"]))
+        spots = []
+        for x0, x1 in rooms:
+            cols = self._fit(x1 - x0)
+            w, h = self._size(cols)
+            x = max(a["left"], x0 + (x1 - x0 - w) // 2)
+            y = max(a["top"], a["top"] + a["height"] - h - self.BOTTOM)
+            spots.append((cols, w, h, x, y))
+            clear = not (x < ox1 and ox0 < x + w and y < oy1)
+            fits = w <= x1 - x0 and h <= a["height"]
+            if clear and fits and cols >= min(self.MIN_COLS, len(self.looks)):
+                break
+        else:
+            spots = spots[:1]
+        cols, w, h, x, y = spots[-1]
+        if (cols, w, h) != (self.cols, self.w, self.h):
+            self.cols, self.w, self.h = cols, w, h
+            self.cv.config(width=w, height=h)
+            if self.visible:
+                self._draw()
+        self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+
+    # --- drawing ---------------------------------------------------------------
+    def _draw(self):
+        c, t = self.cv, self.texts
+        c.delete("all")
+        w, h = self.w, self.h
+        c.create_rectangle(1, 1, w - 2, h - 2, outline=LINE, width=1, fill=BG)
+        L = 18
+        for (x, y, dx, dy) in ((2, 2, 1, 1), (w - 3, 2, -1, 1), (2, h - 3, 1, -1), (w - 3, h - 3, -1, -1)):
+            c.create_line(x, y, x + dx * L, y, fill=CYAN, width=2)
+            c.create_line(x, y, x, y + dy * L, fill=CYAN, width=2)
+        c.create_text(16, 20, anchor="w", text=t.get("title", "LOOK"), fill=CYAN, font=("Consolas", 11, "bold"))
+        c.create_text(w - 16, 20, anchor="e", text=t.get("next", ""), fill=DIM, font=("Consolas", 8))
+        c.create_line(12, 34, w - 12, 34, fill=LINE)
+        self.tiles = {}
+        for i, (key, title, pv, label) in enumerate(self.looks):
+            box = self._tile_box(i)
+            self.tiles[key] = box
+            self._tile(box, key, title, pv, label)
+        c.create_line(12, h - self.FOOT, w - 12, h - self.FOOT, fill=LINE)
+        c.create_text(16, h - self.FOOT // 2, anchor="w", text=t.get("hint", ""), fill=DIM, font=("Consolas", 8))
+
+    def _font(self, pair, size):
+        family, weight = pair
+        return (family, size, weight) if weight else (family, size)
+
+    def _card(self, x0, y0, x1, y1, title, pv, name_size=11, coord_size=20, grid=True):
+        """A small result in the look's colours and fonts: name, coordinate, match bar, world map."""
+        c = self.cv
+        c.create_rectangle(x0, y0, x1, y1, fill=pv["bg"], outline=pv["line"])
+        c.create_text(x0 + 8, y0 + 13, anchor="w", text=title, fill=pv["text"], font=self._font(pv["name_font"], name_size))
+        c.create_text(x0 + 8, y0 + 13 + name_size + coord_size // 2 + 6, anchor="w", text="K-12", fill=pv["accent"],
+                      font=self._font(pv["coord_font"], coord_size))
+        by = y1 - 10
+        c.create_rectangle(x0 + 8, by - 3, x0 + 64, by + 1, fill=pv["panel"], outline=pv["line"])
+        c.create_rectangle(x0 + 8, by - 3, x0 + 48, by + 1, fill=pv["accent"], outline="")
+        if not grid:
+            return
+        g, cell = 52, 2
+        gx, gy = x1 - g - 8, y0 + (y1 - y0 - g) // 2 + 4
+        c.create_rectangle(gx, gy, gx + g, gy + g, fill=pv["panel"], outline=pv["line"])
+        for k in (13, 26, 39):
+            c.create_line(gx + k, gy, gx + k, gy + g, fill=pv["line"])
+            c.create_line(gx, gy + k, gx + g, gy + k, fill=pv["line"])
+        cx, cy = gx + 10 * cell, gy + 11 * cell
+        c.create_rectangle(cx, cy, cx + cell + 2, cy + cell + 2, fill=pv["accent"], outline="")
+        if pv.get("ring"):
+            c.create_oval(cx - 5, cy - 5, cx + 7, cy + 7, outline=pv["accent"], width=1)
+
+    def _tile(self, box, key, title, pv, label):
+        c = self.cv
+        x0, y0, x1, y1 = box
+        on = key == self.active
+        self._card(x0, y0, x1, y0 + self.CARD_H, title, pv, 10, 18, grid=False)
+        ly = y0 + self.CARD_H + (self.TILE_H - self.CARD_H) // 2
+        c.create_rectangle(x0, y0 + self.CARD_H, x1, y1, fill=PANEL if on else BG, outline="")
+        if label:
+            c.create_text(x0 + 6, ly, anchor="w", text=label, fill=CYAN if on else WHITE, font=("Consolas", 8, "bold"))
+        if on:
+            c.create_text(x1 - 6, ly, anchor="e", text=self.texts.get("active", "ACTIVE"), fill=CYAN,
+                          font=("Consolas", 7, "bold"))
+        c.create_rectangle(x0 - (2 if on else 0), y0 - (2 if on else 0), x1 + (2 if on else 0), y1 + (2 if on else 0),
+                           outline=CYAN if on else LINE, width=2 if on else 1)
+
+    # --- showing ---------------------------------------------------------------
+    def show(self, mon, side, active, work=None):
+        self.active = active
+        self.place(mon, side, work)
+        self._draw()
+        self.root.deiconify()
+        self.root.attributes("-topmost", True)
+        no_focus(self.root, click_through=False)      # the window frame exists once shown
+        for ms in (30, 150):                          # and again, should Windows create it a moment later
+            self.root.after(ms, self._styles)
+        self.visible = True
+        self.touch()
+
+    def _styles(self):
+        if self.visible:
+            no_focus(self.root, click_through=False)
+
+    def set_active(self, key):
+        if key != self.active:
+            self.active = key
+            if self.visible:
+                self._draw()
+
+    def touch(self):
+        """An input: the picker stays open PICKER_SECONDS from now."""
+        if self.job:
+            try:
+                self.root.after_cancel(self.job)
+            except Exception:
+                pass
+        self.job = self.root.after(int(PICKER_SECONDS * 1000), self._expire) if self.visible else None
+
+    def _expire(self):
+        self.job = None
+        if self.visible:
+            self.hide()
+            if self.on_timeout:
+                self.on_timeout()
+
+    def hide(self):
+        if self.job:
+            try:
+                self.root.after_cancel(self.job)
+            except Exception:
+                pass
+        self.job = None
+        self.visible = False
+        self.root.withdraw()
+
+    def destroy(self):
+        self.hide()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _click(self, event):
+        for key, (x0, y0, x1, y1) in self.tiles.items():
+            if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+                if self.on_pick:
+                    self.on_pick(key)
+                return
 
 
 # ----------------------------------------------------------------------------
@@ -2565,6 +2837,8 @@ def main():
     except Exception:
         volume = 35
     ov = Looks(tk, app, state["settings"].get("skin", skins.DEFAULT), gate, omon0, volume)
+    # a look that fails later (showing a view again, an animation) falls back to Classic: mark it
+    ov.on_fallback = lambda key: state.get("picker") is not None and state["picker"].set_active(key)
     app.report_callback_exception = ov.on_tk_error
     try:
         # Tcl-level background errors would otherwise open a dialog; they only go to the log
@@ -2619,6 +2893,8 @@ def main():
         state["menu_open"] = bool(ov.visible and ov.view == "history")
         try:
             game, target = monitors()
+            if picker_open() and state["picker"].spot and state["picker"].spot[0] == game:
+                close_picker("scan")              # nor the look picker
             if target[0] == game:
                 # overlay on the game screen: it must not be in the screenshot, only a sound
                 if ov.visible:
@@ -2692,7 +2968,8 @@ def main():
         log("Overlay: last result")
 
     def switch_look(key=None):
-        # Ctrl+F10 or the menu: next or chosen look, remembered in settings.json, at once
+        # Ctrl+F10 with the picker open, Ctrl+F1..F8, a click in the picker or the tray menu:
+        # next or chosen look, remembered in settings.json, at once
         chosen = key or skins.next_look(state["settings"].get("skin", skins.DEFAULT))
         back = ov.last if ov.visible and ov.view in ("history", "result") else None
         menu = bool(back) and ov.view == "history"
@@ -2702,6 +2979,17 @@ def main():
         tray.look = active
         state["look_job"] = state.get("look_job", 0) + 1
         job = state["look_job"]
+        picker = state.get("picker")
+        if picker is not None and picker.visible:
+            # the picker marks the new look; no name to wait for, an open view is back at once
+            picker.set_active(active)
+            picker.touch()
+            if menu:
+                show_menu()
+            elif back:
+                ov.replay(back)
+            picker.set_active(ov.key)         # showing the view again may have fallen back to Classic
+            return
         ov.show_message(tr("look_title"), "%s\n%s" % (skins.title(active), tr("look_hint")), CYAN,
                         seconds=None if back else 3, kind="switch")
         if back:
@@ -2714,11 +3002,57 @@ def main():
                         ov.replay(back)
             app.after(2000, again)
 
+    def ctrl_prefix():
+        return tr("menu_last").split("\t")[-1][:-2]       # "Ctrl+" or "Strg+"
+
+    def picked(key):
+        # click on a tile of the look picker
+        log("Look picker: click %s" % key)
+        switch_look(key)
+
+    def picker_closed(why):
+        state["picker_open"] = False
+        log("Look picker: closed (%s)" % why)
+
+    def open_picker():
+        # Ctrl+F10: all looks at once; Ctrl+F1..F8 or a click chooses one
+        picker = state.get("picker")
+        ctrl = ctrl_prefix()
+        if picker is None:
+            n = min(len(HOTKEY_PICK), len(skins.KEYS))
+            looks = [(k, skins.title(k), skins.preview(k), "%sF%d" % (ctrl, i + 1) if i < n else "")
+                     for i, k in enumerate(skins.KEYS)]
+            texts = {"title": tr("picker_title"), "hint": tr("picker_hint", keys="%sF1-F%d" % (ctrl, n)),
+                     "next": tr("picker_next", combo=ctrl + "F10"), "active": tr("picker_active")}
+            picker = state["picker"] = LookPicker(tk, app, looks, texts, on_pick=picked,
+                                                  on_timeout=lambda: picker_closed("timeout"))
+        game, target = monitors(refresh=True)
+        if busy.locked() and target[0] == game:
+            # a scan of the game screen is running: open once its screenshots are taken
+            if not state.get("picker_waits"):
+                state["picker_waits"] = True
+                log("Look picker: waits for the scan")
+            app.after(100, open_picker)
+            return
+        state["picker_waits"] = False
+        picker.show(target[0], target[1], ov.key)
+        state["picker_open"] = True
+        log("Look picker: open")
+
+    def close_picker(why):
+        picker = state.get("picker")
+        if picker is not None and picker.visible:
+            picker.hide()
+            picker_closed(why)
+
+    def picker_open():
+        return state.get("picker") is not None and state["picker"].visible
+
     def menu_info():
         # key bar and status line of the F10 menu, in the user's language
         def key(name):
             return tr(name).split("\t")[-1]
-        ctrl = key("menu_last")[:-2]                     # "Ctrl+" or "Strg+"
+        ctrl = ctrl_prefix()
         screen = state["settings"].get("screen", "auto")
         if screen == "auto":
             where = tr("status_auto")
@@ -2744,7 +3078,10 @@ def main():
             show_menu()
 
     def toggle_overlay():
-        # F10: hide when visible, otherwise show the menu until F10 is pressed again
+        # F10: closes the look picker first; then hides a visible overlay, otherwise shows the menu
+        if picker_open():
+            close_picker("F10")
+            return
         if ov.visible:
             ov.hide()
             log("Overlay: hidden")
@@ -2764,6 +3101,11 @@ def main():
         save_settings(state["settings"])
         game, target = monitors()
         ov.place(target[0], target[1])
+        if picker_open() and busy.locked() and target[0] == game:
+            close_picker("scan")                  # never onto the game screen while it is captured
+        elif picker_open():
+            state["picker"].place(target[0], target[1])
+            state["picker"].touch()
         if screen == "auto":
             sub = tr("screen_auto")
         elif screen == "game":
@@ -2813,6 +3155,8 @@ def main():
                     if reason not in ("update", "uninstall"):
                         gate.play("quit")
                     ov.hide()
+                    if state.get("picker") is not None:
+                        state["picker"].destroy()
                     if reason in ("update", "uninstall"):
                         tray.close()                     # icon gone at once, no notification
                     else:
@@ -2831,20 +3175,22 @@ def main():
                 elif ev[0] == "loaded":
                     engine = state["engine"]
                     # one action per press, also while the key is held (see HotkeyWatcher)
-                    watcher = HotkeyWatcher({HOTKEY_SCAN: "scan", HOTKEY_QUIT: "quit", HOTKEY_LAST: "last",
-                                             HOTKEY_LOOK: "look", HOTKEY_TOGGLE: "toggle",
-                                             HOTKEY_SCREEN: "screen"},
-                                            key_scan_codes(keyboard), modifier_down)
                     names = {"scan": HOTKEY_SCAN, "quit": HOTKEY_QUIT, "last": HOTKEY_LAST,
                              "look": HOTKEY_LOOK, "toggle": HOTKEY_TOGGLE, "screen": HOTKEY_SCREEN}
+                    for i in range(min(len(HOTKEY_PICK), len(skins.KEYS))):
+                        names["pick%d" % i] = HOTKEY_PICK[i]          # direct keys of the look picker
+                    watcher = HotkeyWatcher({combo: action for action, combo in names.items()},
+                                            key_scan_codes(keyboard), modifier_down)
 
                     def on_key(e, watcher=watcher, names=names):
                         try:
                             action = watcher.feed(e.event_type == "down", e.scan_code, e.name, e.time)
+                            if action and action.startswith("pick") and not state.get("picker_open"):
+                                return                    # direct keys only act while the picker is open
                             if action:
                                 log("Hotkey: %s" % "+".join(k.capitalize() if k in HotkeyWatcher.MODIFIERS
                                                             else k.upper() for k in names[action].split("+")))
-                                events.put((action,))
+                                events.put(("pick", int(action[4:])) if action.startswith("pick") else (action,))
                         except Exception:
                             log(traceback.format_exc())
                     keyboard.hook(on_key)
@@ -2864,7 +3210,13 @@ def main():
                 elif ev[0] == "last":
                     show_last()
                 elif ev[0] == "look":
-                    switch_look(ev[1] if len(ev) > 1 else None)
+                    if len(ev) > 1 or picker_open():
+                        switch_look(ev[1] if len(ev) > 1 else None)    # tray menu, or Ctrl+F10 in the picker
+                    else:
+                        open_picker()
+                elif ev[0] == "pick":
+                    if picker_open() and ev[1] < len(skins.KEYS):
+                        switch_look(skins.KEYS[ev[1]])
                 elif ev[0] == "sounds":
                     # menu switch, remembered in settings.json
                     ov.set_sounds(not gate.on)

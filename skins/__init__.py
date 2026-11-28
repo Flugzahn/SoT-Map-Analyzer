@@ -57,6 +57,34 @@ LOOKS = [
     ("mono", "Mono", _mono),
     ("deep_sea", "Deep Sea", _deep_sea),
 ]
+# small preview of each look for the look picker (Ctrl+F10): its colours and fonts, taken
+# from the look's own module. A look without an entry is shown with the fallback's preview.
+PREVIEWS = {
+    "classic": {"bg": "#061014", "panel": "#0b1c22", "line": "#12343d", "accent": "#2ff3e0",
+                "text": "#e8fffb", "muted": "#3d8f8a", "name_font": ("Consolas", "bold"),
+                "coord_font": ("Consolas", "bold")},
+    "sonar": {"bg": "#050d11", "panel": "#0a1a20", "line": "#12343d", "accent": "#2ff3e0",
+              "text": "#e8fffb", "muted": "#5aa9a3", "name_font": ("Bahnschrift", "bold"),
+              "coord_font": ("Bahnschrift", "bold"), "ring": True},
+    "sea_chart": {"bg": "#d6c394", "panel": "#e6d7b2", "line": "#a98a55", "accent": "#9c2f1f",
+                  "text": "#2e2014", "muted": "#46341f", "name_font": ("Palatino Linotype", "bold"),
+                  "coord_font": ("Palatino Linotype", "bold")},
+    "spyglass": {"bg": "#0b1420", "panel": "#101c2a", "line": "#7a5c22", "accent": "#c9a24a",
+                 "text": "#f3ead2", "muted": "#a8843a", "name_font": ("Georgia", "bold"),
+                 "coord_font": ("Bahnschrift", "bold"), "ring": True},
+    "cipher": {"bg": "#0c0c0e", "panel": "#141416", "line": "#2a2a2e", "accent": "#e2b857",
+               "text": "#f2ecdc", "muted": "#a38d57", "name_font": ("Georgia", "bold"),
+               "coord_font": ("Bahnschrift", "bold")},
+    "impact": {"bg": "#0a0a0c", "panel": "#17171a", "line": "#2a2a2e", "accent": "#ffe500",
+               "text": "#ffffff", "muted": "#b4b4b4", "name_font": ("Impact", ""),
+               "coord_font": ("Bahnschrift", "bold")},
+    "mono": {"bg": "#0e0e0e", "panel": "#161616", "line": "#3a3a3a", "accent": "#f4f4f4",
+             "text": "#f4f4f4", "muted": "#9a9a9a", "name_font": ("Segoe UI Semibold", ""),
+             "coord_font": ("Segoe UI Light", "")},
+    "deep_sea": {"bg": "#020a12", "panel": "#031018", "line": "#0b2a33", "accent": "#5cffb0",
+                 "text": "#e9fffa", "muted": "#5fa39a", "name_font": ("Bahnschrift", "bold"),
+                 "coord_font": ("Bahnschrift", "bold"), "ring": True},
+}
 DEFAULT = "sonar"             # new installations and a missing "skin" value
 FALLBACK = "classic"          # broken "skin" value, or a look that raised an exception
 KEYS = [k for k, _, _ in LOOKS]
@@ -68,6 +96,11 @@ def title(key):
         if k == key:
             return t
     return title(FALLBACK)
+
+
+def preview(key):
+    """Colours and fonts of a look for the look picker; unknown looks get the fallback's."""
+    return dict(PREVIEWS.get(key) or PREVIEWS[FALLBACK])
 
 
 def next_look(current):

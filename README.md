@@ -43,8 +43,8 @@ can check the match yourself.
   of guessing.
 - **The menu on F10.** Your last five islands and their route on the world map, every key, and what is
   set right now. It stays open until you press <kbd>F10</kbd> again.
-- **Eight looks.** Pick the overlay style you like, from the classic scanner to a parchment sea chart. Sounds
-  are optional.
+- **Eight looks.** Press <kbd>Ctrl</kbd>+<kbd>F10</kbd>, see them all at once and pick the overlay style you
+  like with one key or one click, from the classic scanner to a parchment sea chart. Sounds are optional.
 - **Stays out of the way.** No window, no focus stealing, clicks go through the overlay. It sits in the
   notification area until you need it.
 - **Installs, updates and uninstalls itself.** Nothing to configure.
@@ -93,7 +93,7 @@ wizard: double-click it and it installs itself the same way.
 | <kbd>Ctrl</kbd>+<kbd>F9</kbd> | Show or hide your last result again |
 | <kbd>F10</kbd> | Show or hide the menu: recent scans, all keys, current settings |
 | <kbd>Shift</kbd>+<kbd>F10</kbd> | Move the overlay to the next screen |
-| <kbd>Ctrl</kbd>+<kbd>F10</kbd> | Switch to the next look |
+| <kbd>Ctrl</kbd>+<kbd>F10</kbd> | Choose a look: shows all looks, then <kbd>Ctrl</kbd>+<kbd>F1</kbd> to <kbd>Ctrl</kbd>+<kbd>F8</kbd> or a click picks one |
 | <kbd>Shift</kbd>+<kbd>F9</kbd> | Quit the analyzer |
 
 Only <kbd>F9</kbd> takes a screenshot. All other keys just show, hide or move the overlay.
@@ -149,10 +149,26 @@ overlay sits on the game screen, it hides while <kbd>F9</kbd> takes the screensh
 
 ### Looks
 
-The overlay and the intro come in eight looks. Sonar is the default; right-click the tray icon and pick
-another one under **Look**, or press <kbd>Ctrl</kbd>+<kbd>F10</kbd> to step through them. The new look
-applies at once, and the overlay briefly shows its name. Your choice is remembered; the intro uses it from
-the next start. Classic is the original look; it also steps in for the rest of a session if a look ever
+The overlay and the intro come in eight looks. Sonar is the default. Press <kbd>Ctrl</kbd>+<kbd>F10</kbd> and
+a strip along the bottom of the overlay's screen shows all of them at once, each with a preview in its own
+colours and fonts and its key. It sits above the taskbar and keeps clear of the overlay where the screen has
+room for both; on screens narrower than 1020 pixels it folds into two rows of four. Pick
+one with a single key, <kbd>Ctrl</kbd>+<kbd>F1</kbd> for the first up to <kbd>Ctrl</kbd>+<kbd>F8</kbd> for the
+eighth, or click it. The new look applies at once and the strip stays open, so you can try the next one;
+<kbd>Ctrl</kbd>+<kbd>F10</kbd> again steps to the next look. <kbd>F10</kbd> closes the strip, and it closes by
+itself after 8 seconds without a key or click. If the menu or a result was on screen, it is there again in
+the new look. You can also right-click the tray icon and pick a look under **Look**. Your choice is
+remembered; the intro uses it from the next start.
+
+The strip never takes the focus from the game. It is the only window of the tool you can click; the
+<kbd>Ctrl</kbd>+<kbd>F1</kbd> to <kbd>Ctrl</kbd>+<kbd>F8</kbd> keys do nothing while it is closed.
+
+<p align="center">
+  <img src="docs/look-picker.png" alt="The look picker: a strip of eight tiles in one row, each with a small result in the colours and fonts of its look, its key from Ctrl+F1 to Ctrl+F8, and the active look Sonar marked" width="800">
+  <br>
+  <sub>The look picker (<kbd>Ctrl</kbd>+<kbd>F10</kbd>), taken from a screenshot of the running program on Windows.</sub>
+</p>
+ Classic is the original look; it also steps in for the rest of a session if a look ever
 fails. Each look except Classic has its own short sounds: they are off until you tick **Sounds** in
 the same menu.
 
