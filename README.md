@@ -330,7 +330,8 @@ The built-in updater does the same check with the setup of a new version before 
 
 <br>
 
-Everything lives in `%LOCALAPPDATA%\SoT-Map-Analyzer`: the program itself, `log.txt`, your settings in
+Everything lives in `%LOCALAPPDATA%\SoT-Map-Analyzer`: the program itself (`SoT-Map-Analyzer.exe` and the
+`_internal` folder next to it), `log.txt`, your settings in
 `settings.json`, and the last uncertain screenshot in `debug\screenshot.png`. Your recent scans are only
 kept while the tool is running. Collected screenshots, if you switch collecting on, go to
 `Pictures\SoT Map Analyzer` instead (see [Collecting screenshots](#collecting-screenshots)). On start it asks GitHub whether there is a newer release of this

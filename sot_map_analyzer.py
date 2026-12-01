@@ -12,8 +12,8 @@ on the world map as an overlay on the monitor to the left.
 
 While it runs, its icon sits in the notification area of the taskbar.
 
-As an EXE: on first start the tool installs itself to %LOCALAPPDATA%/SoT-Map-Analyzer,
-creates shortcuts in the Start menu and on the desktop and starts from there.
+As an EXE: on first start the tool installs itself (the EXE and its _internal folder) to
+%LOCALAPPDATA%/SoT-Map-Analyzer, creates shortcuts in the Start menu and on the desktop and starts from there.
 
 Only a screenshot is analyzed. The game itself is never touched.
 """
@@ -61,10 +61,10 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.4"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.5"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
-RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (inside the EXE)
+RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (the _internal folder next to the EXE)
 INSTALL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), APP_NAME)
 DATA_DIR = INSTALL_DIR if FROZEN else BASE
 REF_DIR = os.environ.get("SOT_REFS") or os.path.join(DATA_DIR, "refs")
@@ -2229,8 +2229,8 @@ def place_notices():
 
 
 def install_if_needed():
-    """If the EXE is started from e.g. the downloads folder: copy it to %LOCALAPPDATA%,
-    create shortcuts, start from there. Returns True if this process should exit."""
+    """If the EXE is started from e.g. the downloads folder: copy it and its _internal folder to
+    %LOCALAPPDATA%, create shortcuts, start from there. Returns True if this process should exit."""
     if not FROZEN or os.environ.get("SOT_NO_INSTALL"):
         return False
     here = os.path.normcase(os.path.abspath(sys.executable))
@@ -2243,6 +2243,34 @@ def install_if_needed():
         return True
     try:
         os.makedirs(INSTALL_DIR, exist_ok=True)
+        # the program folder: _internal holds Python, the libraries and the bundled files. It is copied
+        # next to the old one first and only then swapped in, so a failed copy leaves the old one intact
+        # and no file of another version stays behind.
+        here_res = os.path.join(BASE, "_internal")
+        if os.path.normcase(os.path.abspath(RES_DIR)) == os.path.normcase(os.path.abspath(here_res)):
+            res_target = os.path.join(INSTALL_DIR, "_internal")
+            fresh = tempfile.mkdtemp(prefix="_internal.new-", dir=INSTALL_DIR)
+            old = None
+            try:
+                shutil.copytree(here_res, fresh, dirs_exist_ok=True)
+                if os.path.lexists(res_target):
+                    old = tempfile.mkdtemp(prefix="_internal.old-", dir=INSTALL_DIR)
+                    os.rmdir(old)
+                    os.rename(res_target, old)
+                try:
+                    os.rename(fresh, res_target)
+                except Exception:
+                    if old:
+                        os.rename(old, res_target)
+                    raise
+            finally:
+                if os.path.isdir(fresh):
+                    shutil.rmtree(fresh, ignore_errors=True)
+            if old:
+                if os.path.islink(old):
+                    os.unlink(old)
+                else:
+                    shutil.rmtree(old, ignore_errors=True)
         shutil.copy2(sys.executable, target)
     except Exception as e:
         message_box(tr("msg_install_failed", e=e), error=True)
