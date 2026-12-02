@@ -61,7 +61,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.5"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.6"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (the _internal folder next to the EXE)
@@ -1356,10 +1356,12 @@ class Looks:
     It switches looks without a restart. If a look fails while it is built or used, the
     program logs it and uses Classic for the rest of the session."""
 
-    def __init__(self, tk, app, key, gate, mon, volume=35):
+    def __init__(self, tk, app, key, gate, mon, volume=None):
         import skins
+        from skins.sound import DEFAULT_VOLUME
         self.skins = skins
-        self.app, self.gate, self.volume = app, gate, volume
+        self.app, self.gate = app, gate
+        self.volume = DEFAULT_VOLUME if volume is None else volume
         self.tk = tk
         self.look_tk = LookTk(tk, look_window_class(tk, app))
         self.classes = {}             # key -> (Overlay, Splash, Sound)
@@ -3259,10 +3261,11 @@ def main():
     app = tk.Tk()                             # hidden; owns the main loop, every look window belongs to it
     app.withdraw()
     gate = SoundGate(state["settings"].get("sounds", False) is True)
+    from skins.sound import DEFAULT_VOLUME
     try:
-        volume = int(state["settings"].get("volume", 35))
+        volume = int(state["settings"].get("volume", DEFAULT_VOLUME))
     except Exception:
-        volume = 35
+        volume = DEFAULT_VOLUME
     ov = Looks(tk, app, state["settings"].get("skin", skins.DEFAULT), gate, omon0, volume)
     # a look that fails later (showing a view again, an animation) falls back to Classic: mark it
     ov.on_fallback = lambda key: state.get("picker") is not None and state["picker"].set_active(key)

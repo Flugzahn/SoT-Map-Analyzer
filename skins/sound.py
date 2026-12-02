@@ -14,6 +14,8 @@ import numpy as np
 RATE = 44100
 NAMES = ("ready", "scan", "sure", "unsure", "none", "open", "close", "switch", "quit", "accent")
 REQUIRED = ("ready", "scan", "sure", "unsure")
+DEFAULT_VOLUME = 70     # volume (0..100) when settings.json sets none
+TARGET_PEAK = 0.89      # peak of a look's loudest sound at volume 100 (-1 dBFS)
 
 
 class _Player:
@@ -68,16 +70,19 @@ class SoundBase:
     """A look subclasses this and only sets SOUNDS = {name: function}.
 
     On creation every sound is computed once (WAV bytes with the volume applied and the
-    fades checked, see edge_fade). play(name) hands the sound to the shared PLAYER and
-    returns at once. Use it from the Tk thread only."""
+    fades checked, see edge_fade). All sounds of a look share one gain (look_gain) that
+    brings the loudest of them to TARGET_PEAK; the volume scales from there. play(name)
+    hands the sound to the shared PLAYER and returns at once. Use it from the Tk thread only."""
     SOUNDS = {}
 
     def __init__(self, settings=None, log=None):
         settings = settings or {}
         self.on = bool(settings.get("sound", True))
-        self.volume = max(0, min(100, int(settings.get("volume", 35))))
+        self.volume = max(0, min(100, int(settings.get("volume", DEFAULT_VOLUME))))
         if log:
             PLAYER.log = log
+        self._raw = {}
+        self._gain = None
         self._wav = {}
         if not self.on or self.volume == 0:
             return
@@ -90,13 +95,23 @@ class SoundBase:
         v = self.volume if volume is None else volume
         return (v / 100.0) ** 2
 
+    def _faded(self, name):
+        if name not in self._raw:
+            self._raw[name] = edge_fade(np.asarray(self.SOUNDS[name](), dtype=np.int16).astype(np.float32) / 32767.0)
+        return self._raw[name]
+
+    @property
+    def gain(self):
+        if self._gain is None:
+            self._gain = look_gain([self._faded(n) for n in self.SOUNDS])
+        return self._gain
+
     def samples(self, name, volume=None):
-        """The sound as float32 (-1..1) scaled by (volume/100)**2; None if it does not exist."""
-        fn = self.SOUNDS.get(name)
-        if fn is None:
+        """The sound as float32 (-1..1) scaled by the look's gain and (volume/100)**2; None if
+        it does not exist."""
+        if name not in self.SOUNDS:
             return None
-        x = edge_fade(np.asarray(fn(), dtype=np.int16).astype(np.float32) / 32767.0)
-        return x * self.factor(volume)
+        return self._faded(name) * np.float32(self.gain * self.factor(volume))
 
     def play(self, name):
         if name not in NAMES:
@@ -104,6 +119,13 @@ class SoundBase:
         wav = self._wav.get(name)
         if wav is not None:
             PLAYER.play(wav)
+
+
+def look_gain(sounds):
+    """Gain that brings the loudest of the given float sounds to TARGET_PEAK (1.0 if all are
+    silent), so a look keeps the loudness ratios between its sounds."""
+    peak = max((float(np.max(np.abs(x))) for x in sounds if len(x)), default=0.0)
+    return TARGET_PEAK / peak if peak > 0 else 1.0
 
 
 # Every sound fades in and out over at least FADE_MS, counted from the first and to the
