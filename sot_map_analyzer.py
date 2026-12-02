@@ -41,7 +41,7 @@ import numpy as np
 # ----------------------------------------------------------------------------
 HOTKEY_SCAN = "f9"
 HOTKEY_QUIT = "shift+f9"
-HOTKEY_LAST = "ctrl+f9"   # show the last result again (no screenshot, no new scan)
+HOTKEY_LAST = "ctrl+f9"   # switch between the last result and the menu (no screenshot, no new scan)
 HOTKEY_TOGGLE = "f10"     # show/hide the overlay with the recent scans
 HOTKEY_SCREEN = "shift+f10"   # move the overlay to the next screen (remembered)
 HOTKEY_LOOK = "ctrl+f10"  # open the look picker; while it is open: next look (remembered)
@@ -50,7 +50,7 @@ HISTORY_SIZE = 5          # number of recent scans kept for this session
 SHOW_INTRO = True         # intro on startup
 MONITOR = 0              # game monitor: 0 = automatic (window "Sea of Thieves", else primary monitor), 1/2/3 = fixed
 OVERLAY_ON = "left"      # result position: "left"/"right" of the game monitor, or "game" = on it
-OVERLAY_SECONDS = 20     # how long the result stays on screen
+OVERLAY_SECONDS = 20     # how long a message stays on screen (a result stays until it is closed)
 MIN_INLIERS = 25         # number of matching image features a sure match needs
 MIN_RATIO = 4.0          # ... and how many times more than the second-best island
 RETRIES = 2              # extra captures if the first one is not conclusive
@@ -61,7 +61,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.6"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.3.7"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (the _internal folder next to the EXE)
@@ -1495,6 +1495,7 @@ class Looks:
         self.gate.silent = True
         try:
             self._call(name, *a, **kw)
+            self.last = last                     # still the same view (see passing() in main)
         finally:
             self.gate.silent = False
 
@@ -3325,7 +3326,9 @@ def main():
         # busy is taken here and released by the scan thread, so a second F9 waits its turn.
         if state["engine"] is None or not busy.acquire(False):
             return
-        state["menu_open"] = bool(ov.visible and ov.view == "history")
+        back = view_below()
+        state["menu_open"] = bool(back) and back[0] == "show_history"
+        state["passing"] = None                   # a hint on screen must not bring its view back now
         try:
             game, target = monitors()
             if picker_open() and state["picker"].spot and state["picker"].spot[0] == game:
@@ -3382,22 +3385,50 @@ def main():
         finally:
             busy.release()
 
+    def view_below():
+        # the view to come back to: the menu or result on screen, also below a passing message
+        if not ov.visible:
+            return None
+        if ov.view in ("history", "result"):
+            return ov.last
+        shown = state.get("passing")
+        return shown[1] if shown and shown[0] is ov.last else None
+
+    def bring_back(back):
+        if back[0] == "show_history":
+            show_menu()                           # rebuilt: the status line may have changed
+        else:
+            ov.replay(back)
+
+    def passing(back, seconds, *a, **kw):
+        # a message for a few seconds; then the view `back` again, if there was one and nothing else came
+        ov.show_message(*a, seconds=None if back else seconds, **kw)
+        state["passing"] = shown = (ov.last, back)
+        if back:
+            def again():
+                if state["passing"] is shown and ov.visible and ov.last is shown[0]:
+                    state["passing"] = None
+                    bring_back(back)
+            app.after(int(seconds * 1000), again)
+
     def show_last():
-        # Ctrl+F9: the last result again, without a screenshot; hides a visible overlay
-        if ov.visible:
-            ov.hide()
-            log("Overlay: hidden")
-            return
+        # Ctrl+F9: switches between the last result and the menu, without a screenshot; never hides
+        back = view_below()
         game, target = monitors(refresh=True)
         ov.place(target[0], target[1])
         if not state["history"]:
-            ov.show_message(tr("no_scan_yet"), tr("no_scan_sub"), AMBER, seconds=None)
+            passing(back, 2 if back else 3, tr("no_scan_yet"), tr("no_scan_sub"), AMBER)
             log("Overlay: no scan yet")
+            return
+        state["picker_menu"] = False              # chosen by key: it stays when the look picker closes
+        if ov.visible and ov.view == "result":
+            show_menu()
+            log("Overlay: menu")
             return
         e = state["history"][0]
         gate.swap = {"sure": "open", "unsure": "open"}   # nothing new was recognized
         try:
-            ov.show_result(e["res"], e["sure"], e["ms"], e["thumb"], e["frames"], history=state["history"])
+            ov.show_result(e["res"], e["sure"], e["ms"], e["thumb"], e["frames"], seconds=None, history=state["history"])
         finally:
             gate.swap = {}
         log("Overlay: last result")
@@ -3406,36 +3437,23 @@ def main():
         # Ctrl+F10 with the picker open, Ctrl+F1..F8, a click in the picker or the tray menu:
         # next or chosen look, remembered in settings.json, at once
         chosen = key or skins.next_look(state["settings"].get("skin", skins.DEFAULT))
-        back = ov.last if ov.visible and ov.view in ("history", "result") else None
-        menu = bool(back) and ov.view == "history"
+        back = view_below()
         state["settings"]["skin"] = chosen
         save_settings(state["settings"])
         active = ov.switch(chosen)
         tray.look = active
-        state["look_job"] = state.get("look_job", 0) + 1
-        job = state["look_job"]
         picker = state.get("picker")
         if picker is not None and picker.visible:
             # the picker marks the new look; no name to wait for, an open view is back at once
             picker.set_active(active)
             picker.touch()
-            if menu:
-                show_menu()
-            elif back:
-                ov.replay(back)
+            if back:
+                bring_back(back)
             picker.set_active(ov.key)         # showing the view again may have fallen back to Classic
             return
-        ov.show_message(tr("look_title"), "%s\n%s" % (skins.title(active), tr("look_hint")), CYAN,
-                        seconds=None if back else 3, kind="switch")
-        if back:
-            # a view was open: show the name briefly, then that view again in the new look
-            def again():
-                if state["look_job"] == job and ov.visible and ov.view == "message":
-                    if menu:
-                        show_menu()           # status line with the new look
-                    else:
-                        ov.replay(back)
-            app.after(2000, again)
+        # a view that was open comes back in the new look
+        passing(back, 2 if back else 3, tr("look_title"), "%s\n%s" % (skins.title(active), tr("look_hint")), CYAN,
+                kind="switch")
 
     def ctrl_prefix():
         return tr("menu_last").split("\t")[-1][:-2]       # "Ctrl+" or "Strg+"
@@ -3449,9 +3467,9 @@ def main():
         state["picker_open"] = False
         log("Look picker: closed (%s)" % why)
         if state.pop("picker_menu", False):
-            # the menu was only opened for the picker to dock to; a screen hint must not bring it back
-            state["screen_job"] = state.get("screen_job", 0) + 1
-            if ov.visible and ov.view in ("history", "message"):
+            # the menu was only opened for the picker to dock to (a scan may have put a result there)
+            back = view_below()
+            if ov.visible and ov.view in ("history", "message") and not (back and back[0] == "show_result"):
                 ov.hide()
                 log("Overlay: hidden (look picker)")
 
@@ -3520,10 +3538,6 @@ def main():
         # F10 view: recent scans (or the hint that there are none yet), key bar, status line; stays open
         ov.show_history(state["history"], seconds=None, menu=menu_info())
 
-    def menu_again(job):
-        if state.get("menu_job") == job and ov.visible and ov.view in ("result", "message"):
-            show_menu()
-
     def toggle_overlay():
         # F10: closes the look picker first; then hides a visible overlay, otherwise shows the menu
         if picker_open():
@@ -3542,7 +3556,7 @@ def main():
         # Shift+F10: next screen, remembered in settings.json
         monitors(refresh=True)
         count = len(tl.sct.monitors[1:])
-        reopen = ov.visible and ov.view == "history"
+        back = view_below()
         screen = next_screen(state["settings"].get("screen", "auto"), count)
         state["settings"]["screen"] = screen
         save_settings(state["settings"])
@@ -3560,16 +3574,7 @@ def main():
         else:
             sub = tr("screen_n", n=screen, total=count)
         log("Overlay screen: %s" % screen)
-        state["screen_job"] = state.get("screen_job", 0) + 1
-        job = state["screen_job"]
-        ov.show_message(tr("screen_title"), "%s\n%s" % (sub, tr("screen_hint")), CYAN,
-                        seconds=None if reopen else 3, kind="switch")
-        if reopen:
-            # the history was open: show the hint briefly, then bring the history back (unless F10 closed it)
-            def back():
-                if state["screen_job"] == job and ov.visible and ov.view == "message":
-                    show_menu()
-            app.after(2000, back)
+        passing(back, 2 if back else 3, tr("screen_title"), "%s\n%s" % (sub, tr("screen_hint")), CYAN, kind="switch")
 
     def after_intro():
         pass
@@ -3715,7 +3720,8 @@ def main():
                     text = tr("update_installing", v=ev[1])
                     if ov.intro_running():
                         ov.finish_intro(text)
-                    ov.show_message("UPDATE", "%s\n%s" % (ev[1], tr("update_restart")), CYAN, kind="update")
+                    passing(view_below(), OVERLAY_SECONDS, "UPDATE", "%s\n%s" % (ev[1], tr("update_restart")), CYAN,
+                            kind="update")
                     app.after(2500, install_update, ev[1:])
                 elif ev[0] == "update_failed":
                     log("Update %s: setup ended (exit code %s) without closing the analyzer, not installed;"
@@ -3728,28 +3734,27 @@ def main():
                     tray.set_state(tr("error"))
                     if ov.intro_running():
                         ov.finish_intro(tr("error_log"))
-                    ov.show_message(tr("error"), ev[1], RED, kind="error")
+                    back = view_below()
+                    if state.pop("menu_open", False):     # the scan failed: as after "nothing found"
+                        back = ("show_history",)
+                    passing(back, OVERLAY_SECONDS, tr("error"), ev[1], RED, kind="error")
                 elif ev[0] == "result":
                     engine = state["engine"]
                     _, res, sure, ms, frames, target, game = ev
                     ov.place(target[0], target[1])
-                    # the menu was open: the result stays for the usual time, then the menu comes back
-                    back = state.pop("menu_open", False)
-                    secs = None if back else OVERLAY_SECONDS
+                    # a result stays until it is closed; a message passes, then an open menu comes back
+                    back = ("show_history",) if state.pop("menu_open", False) else None
                     if not engine.names:
-                        ov.show_message(tr("no_maps"), tr("no_maps_sub"), RED, ms, seconds=secs, kind="error")
+                        passing(back, OVERLAY_SECONDS, tr("no_maps"), tr("no_maps_sub"), RED, ms, kind="error")
                     elif not res or res[0][0] < 8:
-                        ov.show_message(tr("no_map_found"),
-                                        tr("no_map_sub", w=game["width"], h=game["height"], x=game["left"], y=game["top"]),
-                                        AMBER, ms, seconds=secs, kind="none")
+                        passing(back, OVERLAY_SECONDS, tr("no_map_found"),
+                                tr("no_map_sub", w=game["width"], h=game["height"], x=game["left"], y=game["top"]),
+                                AMBER, ms, kind="none")
                     else:
                         thumb = engine.thumbs[engine.names.index(res[0][1])]
                         state["history"] = add_to_history(state["history"],
                                                           history_entry(res, sure, ms, thumb, frames))
-                        ov.show_result(res, sure, ms, thumb, frames, seconds=secs, history=state["history"])
-                    if back:
-                        state["menu_job"] = state.get("menu_job", 0) + 1
-                        app.after(int(OVERLAY_SECONDS * 1000), menu_again, state["menu_job"])
+                        ov.show_result(res, sure, ms, thumb, frames, seconds=None, history=state["history"])
         except queue.Empty:
             pass
         app.after(8, pump)

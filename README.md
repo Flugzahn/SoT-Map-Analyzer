@@ -97,17 +97,18 @@ one to the desktop, and starts the tool. Updates install on their own, so you on
 | Key | Action |
 |---|---|
 | <kbd>F9</kbd> | Analyze the treasure map you are holding up |
-| <kbd>Ctrl</kbd>+<kbd>F9</kbd> | Show or hide your last result again |
+| <kbd>Ctrl</kbd>+<kbd>F9</kbd> | Switch between your last result and the menu |
 | <kbd>F10</kbd> | Show or hide the menu: recent scans, all keys, current settings |
 | <kbd>Shift</kbd>+<kbd>F10</kbd> | Move the overlay to the next screen |
 | <kbd>Ctrl</kbd>+<kbd>F10</kbd> | Choose a look: shows all looks, then <kbd>Ctrl</kbd>+<kbd>F1</kbd> to <kbd>Ctrl</kbd>+<kbd>F8</kbd> or a click picks one |
 | <kbd>Shift</kbd>+<kbd>F9</kbd> | Quit the analyzer |
 
-Only <kbd>F9</kbd> takes a screenshot. All other keys just show, hide or move the overlay.
+Only <kbd>F9</kbd> takes a screenshot. All other keys just show, hide, switch or move the overlay.
 
 After a short intro the tool has no window. The overlay appears in the top corner of the monitor to the
 left of the game, or on the game monitor if there is no monitor to the left. It does not take focus from
-the game, clicks go through it, and it disappears after 20 seconds.
+the game and clicks go through it. A result stays until you close it with <kbd>F10</kbd> or scan again;
+messages disappear after a short time.
 
 > [!TIP]
 > Hold the map so that it fills a good part of the screen. If the first capture is not conclusive, the
@@ -135,10 +136,11 @@ the same menu.
 Press <kbd>F10</kbd> to see the program: your last five islands with their route on the world map, a bar
 with every key, and a status line with the look, the overlay screen, sounds and the version. The menu stays
 open until you press <kbd>F10</kbd> again, so you can keep it on screen while you sail. A scan with
-<kbd>F9</kbd> shows its result as usual and then returns to the menu.
+<kbd>F9</kbd> replaces it with the result; <kbd>Ctrl</kbd>+<kbd>F9</kbd> brings the menu back.
 
 After your second scan, the result card also lists your last five islands. To see the result card of your
-last scan again without taking a new screenshot, press <kbd>Ctrl</kbd>+<kbd>F9</kbd>.
+last scan again without taking a new screenshot, press <kbd>Ctrl</kbd>+<kbd>F9</kbd>. Pressing it again
+switches back to the menu. <kbd>F10</kbd> closes either one.
 
 ### Which screen
 
