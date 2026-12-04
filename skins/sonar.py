@@ -20,7 +20,7 @@ from .frames import FrameChain
 
 NAME = "sonar"
 TITLE = "Sonar"
-LOOPS = {}                      # no endless loop in result, history or message
+LOOPS = {}                      # no endless loop in result, pages or message
 
 # Colours; the muted tone is raised to #5aa9a3 for enough contrast
 BG, SURFACE, LINE = "#050d11", "#0a1a20", "#12343d"
@@ -34,6 +34,23 @@ FONT_DISPLAY = "Bahnschrift"
 # Glow behind the coordinate: radial ellipse, semi-axes 70 x 32 px, 35 % in the centre
 GLOW_RX, GLOW_RY, GLOW_MAX = 70.0, 32.0, 0.35
 GLOW_W, GLOW_H = 144, 68          # 9 792 px, kept below 10 000 px
+
+# Menu page (also "Move overlay"): the window is as high as its rows need
+MENU_TOP = 46                     # first row
+MENU_ROW, MENU_ROW_H = 43, 38     # pitch and height of the rows
+MENU_REST = 126                   # height of everything that is not a row
+BAR_H = 40                        # bar with the navigation keys at the bottom of both pages
+
+# History page: map on the left, instruments beside it, logbook below
+HIST_PAGE_H = 634                 # the same for every number of islands
+MX, MY, MC = 32, 48, 11           # map: left, top, size of a cell
+MG = MC * 26
+IX0, IX1 = 334, 544               # instruments: left and right edge
+SORT_Y0, SORT_Y1 = 126, 248       # box of the sorting
+CLEAR_Y0, CLEAR_Y1 = 262, 334     # box of "Clear history"
+LY, LH = 358, 230                 # logbook: first line and height
+LOG_ROW = 46.0                    # pitch of its rows
+ENTRANCE_MS = 740                 # ping and echo when the page opens
 
 
 # ----------------------------------------------------------------------------
@@ -224,9 +241,91 @@ def _fit(text, max_px, span):
     return by_word if len(by_word) + 3 >= len(by_char) else by_char
 
 
+def _wrap(text, room, span, lines):
+    """Breaks text into at most that many lines of whole words; None if it does not fit."""
+    out = []
+    for word in text.split():
+        if out and span(out[-1] + " " + word) <= room:
+            out[-1] += " " + word
+        else:
+            out.append(word)
+    if len(out) > lines or any(span(t) > room for t in out):
+        return None
+    return out
+
+
+def _fit_lines(text, room, sizes, font, lines):
+    """Largest size at which text fits into that many lines: (size, lines)."""
+    for pt in sizes:
+        out = _wrap(text, room, font(pt), lines)
+        if out:
+            return pt, out
+    pt = sizes[-1]
+    return pt, [_fit(text, room, font(pt))]
+
+
+def _crosses(p, q, box):
+    """Does the segment p-q touch the box (x0, y0, x1, y1)? Clipped against one edge after the other."""
+    t0, t1 = 0.0, 1.0
+    for a, d, lo, hi in ((p[0], q[0] - p[0], box[0], box[2]), (p[1], q[1] - p[1], box[1], box[3])):
+        if abs(d) < 1e-9:
+            if a < lo or a > hi:
+                return False
+            continue
+        u, v = (lo - a) / d, (hi - a) / d
+        t0, t1 = max(t0, min(u, v)), min(t1, max(u, v))
+    return t0 <= t1
+
+
+def _overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _place_numbers(points, sizes, radii, area):
+    """Centres for the numbers of the points: near their own point, inside area, never on another number or
+    on a point, and off the route where that is possible. The most crowded points choose first."""
+    n = len(points)
+    dots = [(x - r - 1, y - r - 1, x + r + 1, y + r + 1) for (x, y), r in zip(points, radii)]
+    segs = list(zip(points, points[1:]))
+
+    def crowd(i):
+        return sum(1 for q in points if math.hypot(q[0] - points[i][0], q[1] - points[i][1]) < 34)
+    order = sorted(range(n), key=lambda i: (-crowd(i), i))
+    placed, boxes = {}, []
+    ways = [(math.cos(k * math.pi / 8), math.sin(k * math.pi / 8)) for k in range(16)]
+    for i in order:
+        (px, py), (w, h) = points[i], sizes[i]
+        best = None
+        for d in range(0, 130, 5):
+            if best is not None and best[0] <= d * 0.5:
+                break                                   # farther out can only cost more
+            for dx, dy in ways:
+                # d is the gap between the point and the near side of the number
+                x = px + dx * (radii[i] + w / 2.0 + 2 + d)
+                y = py + dy * (radii[i] + h / 2.0 + 2 + d)
+                box = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+                if box[0] < area[0] + 2 or box[1] < area[1] + 2 or box[2] > area[2] - 2 or box[3] > area[3] - 2:
+                    continue
+                if any(_overlap(box, b) for b in dots) or any(_overlap(box, b) for b in boxes):
+                    continue
+                cost = d * 0.5 + 5.0 * sum(1 for p, q in segs if _crosses(p, q, box))
+                cost += 9.0 * sum(1 for b in boxes if _crosses((px, py), (x, y), b))
+                cost += 9.0 * sum(1 for k, b in enumerate(dots) if k != i and _crosses((px, py), (x, y), b))
+                # a placed number must not hide the link of an earlier one
+                cost += 9.0 * sum(1 for k, (qx, qy) in placed.items() if _crosses(points[k], (qx, qy), box))
+                if best is None or cost < best[0]:
+                    best = (cost, x, y, box)
+        if best is None:                                # never happens with 10 numbers; stay on the map anyway
+            best = (0, min(max(px, area[0] + w), area[2] - w), min(max(py, area[1] + h), area[3] - h),
+                    (px, py, px, py))
+        placed[i] = (best[1], best[2])
+        boxes.append(best[3])
+    return [placed[i] for i in range(n)]
+
+
 def setup(sma):
     tr = sma.tr
-    OW, OH, STRIP_H, CELL, TW, TH = sma.OW, sma.OH, sma.STRIP_H, sma.CELL, sma.TW, sma.TH
+    OW, OH, CELL, TW, TH = sma.OW, sma.OH, sma.CELL, sma.TW, sma.TH
     GX, GY = 306, 62
     G = CELL * 26
     MAP_RECT = (GX, GY, GX + G, GY + G)
@@ -237,7 +336,6 @@ def setup(sma):
 
     def display(pt):
         return lambda s: _width_display(s, pt)
-    MENU_H = 76                     # F10 menu: the window grows at the bottom by this much
 
     class Sound(SoundBase):
         SOUNDS = SOUNDS
@@ -260,6 +358,7 @@ def setup(sma):
             self.img = None
             self.strips = []          # darkened strips of the thumbnail, computed once per result
             self.map_box = None
+            self.route_key = None     # what the history page showed last
 
         # --- Basics ----------------------------------------------------------
         def _play(self, name):
@@ -299,39 +398,6 @@ def setup(sma):
                 c.create_text(OW - 16, 18, anchor="e", text=title, fill=MUTED, font=(FONT_MONO, 9))
             c.create_line(12, 34, OW - 12, 34, fill=LINE)
             return corners
-
-        def _menu_panel(self, menu, h):
-            """F10 menu: key caps in two rows of three, below them the status line with a sonar blip."""
-            c = self.cv
-            y0 = OH - 30
-            c.create_line(12, y0, OW - 12, y0, fill=LINE)
-            col = (OW - 32) / 3.0
-            for i, (key, label) in enumerate(menu["keys"]):
-                x = 16 + (i % 3) * col
-                y = y0 + 18 + (i // 3) * 22
-                kw = _width_mono(key, 8) + 10
-                c.create_rectangle(x, y - 8, x + kw, y + 8, outline=LINE, fill=SURFACE)
-                c.create_text(x + kw / 2.0, y, text=key, fill=CYAN, font=(FONT_MONO, 8, "bold"))
-                c.create_text(x + kw + 6, y, anchor="w", text=_fit(label, col - kw - 14, mono(8)), fill=WHITE,
-                              font=(FONT_MONO, 8))
-            y1 = h - 38
-            c.create_line(12, y1, OW - 12, y1, fill=LINE)
-            ys = h - 20
-            c.create_oval(16, ys - 3, 22, ys + 3, outline=CYAN, fill=CYAN)
-            vw = _width_mono(menu["version"], 8)
-            x, room = 30.0, OW - 16 - vw - 16 - 30
-            for label, value in menu["status"]:
-                lab = label.upper()
-                need = _width_mono(lab, 8) + 6 + _width_mono(value, 8)
-                if need > room:
-                    value = _fit(value, max(0.0, room - _width_mono(lab, 8) - 6), mono(8))
-                c.create_text(x, ys, anchor="w", text=lab, fill=MUTED, font=(FONT_MONO, 8))
-                c.create_text(x + _width_mono(lab, 8) + 6, ys, anchor="w", text=value, fill=CYAN,
-                              font=(FONT_MONO, 8, "bold"))
-                step = min(need, room) + 18
-                x += step
-                room -= step
-            c.create_text(OW - 16, ys, anchor="e", text=menu["version"], fill=MUTED, font=(FONT_MONO, 8))
 
         def _grow_corners(self, corners, length):
             L = max(1, length)
@@ -501,7 +567,7 @@ def setup(sma):
             if sound_name:
                 self._play(sound_name)
 
-        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None):
+        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None, note=None):
             single_screen = not (self.visible and self.view == "scanning")
             self._stop()
             self.view = "result"
@@ -510,8 +576,7 @@ def setup(sma):
             second = res[1] if len(res) > 1 else (0, "-")
             accent = CYAN if sure else AMBER_COLOR
             grid, region = sma.INFO.get(name, ("?", "?"))
-            has_strip = bool(history) and len(history) > 1
-            h = OH + STRIP_H if has_strip else OH
+            h = OH
             cell = _cell(grid)
             coord = grid if sure else grid + " ?"
             # single-screen version: decoration squeezed to at most 400 ms
@@ -558,6 +623,11 @@ def setup(sma):
             c.create_text(16, 18, anchor="w", text="MAP-ANALYZER", fill=accent, font=(FONT_MONO, 11, "bold"))
             c.create_text(OW - 16, 18, anchor="e", text="%d ms" % ms, fill=MUTED, font=(FONT_MONO, 9))
             c.create_line(12, 34, OW - 12, 34, fill=LINE)
+            if note:                        # a chip in the header, between the name and the time
+                text = _fit(note, 300, mono(9))
+                nw = _width_mono(text, 9) / 2.0 + 10
+                c.create_rectangle(306 - nw, 8, 306 + nw, 28, outline="", fill=AMBER_COLOR)
+                c.create_text(306, 18, text=text, fill=BG, font=(FONT_MONO, 9, "bold"))
             self._map_labels(tr("world_map"), cell, accent)
 
             # left column (up to x=280): the glow behind the coordinate lies below all texts
@@ -623,8 +693,6 @@ def setup(sma):
             c.create_text(16, h - 16, anchor="w", text=_fit(tr("footer"), (OW - 32) * 0.88, mono(8)),
                           fill=MUTED, font=(FONT_MONO, 8))
 
-            tiles = self._history_strip(history) if has_strip else []
-
             # Order in which the grid lines appear: by distance to the cell (0 to 300 ms)
             if cell:
                 col, row = cell
@@ -651,7 +719,7 @@ def setup(sma):
             rings_end = max(a + d for a, d, _ in ring_plan)
             anim = {"feste": False, "kante": None, "streifen": 0, "breite": -1.0, "dx": 0.0}
             w0, w1 = 100 * f, 400 * f           # wipe edge and bar
-            end = max(rings_end, w1, 300 * f, (720 * f if not sure else 0), 40 * len(tiles) + 170) + 20
+            end = max(rings_end, w1, 300 * f, (720 * f if not sure else 0)) + 20
 
             def set_ring(pieces, items, col_, span):
                 for k, item in enumerate(items):
@@ -714,167 +782,373 @@ def setup(sma):
                     for item, _, _ in self.strips:
                         c.itemconfig(item, state="hidden")
                     c.itemconfig(edge, state="hidden")
-                # history strip: tiles slide in from below
-                for i, (tag, offset) in enumerate(tiles):
-                    p = (t - 40 * i) / 160.0
-                    target = 12.0 * (1.0 - _ease_out(p))
-                    if abs(target - offset[0]) > 0.01:
-                        c.move(tag, 0, target - offset[0])
-                        offset[0] = target
                 return t < end
 
             self._show(seconds)
             self.chain.start(16, frame)
             self._play("sure" if sure else "unsure")
 
-        def _history_strip(self, history):
-            """Recent scans as tiles below the result; they start 12 px lower and slide in."""
-            c = self.cv
-            c.create_text(16, OH - 36, anchor="w", text=_fit(tr("history"), 200, mono(8)), fill=MUTED,
-                          font=(FONT_MONO, 8))
-            w = (OW - 32 - 4 * 6) / 5.0
-            y0, y1 = OH - 24, OH + 46
-            inside = (w - 16) * 0.88
-            tiles = []
-            for i, e in enumerate(history[:5]):
-                tag = "kachel%d" % i
-                x = 16 + i * (w + 6)
-                is_sure = e["sure"]
-                col = (CYAN if is_sure else AMBER_COLOR) if i == 0 else (MUTED if is_sure else AMBER_COLOR)
-                c.create_rectangle(x, y0 + 12, x + w, y1 + 12, outline=CYAN if i == 0 else LINE,
-                                   fill=SURFACE, tags=tag)
-                # unsure: question mark right next to the coordinate
-                c.create_text(x + 8, y0 + 28, anchor="w", text=e["grid"] + ("" if is_sure else "?"),
-                              fill=col, font=(FONT_MONO, 10, "bold"), tags=tag)
-                c.create_text(x + w - 8, y0 + 28, anchor="e", text=e["time"], fill=MUTED,
-                              font=(FONT_MONO, 9), tags=tag)
-                c.create_text(x + 8, y0 + 47, anchor="w", text=_fit(e["name"], inside, mono(9)), fill=WHITE,
-                              font=(FONT_MONO, 9), tags=tag)
-                c.create_text(x + 8, y0 + 64, anchor="w", text=_fit(e["region"], inside, mono(9)),
-                              fill=MUTED, font=(FONT_MONO, 9), tags=tag)
-                tiles.append((tag, [12.0]))
-            return tiles
+        # --- Pages: picture of the voyage above, logbook below ----------------
+        def _page_frame(self, title, accent, h):
+            corners = self._draw_frame(_fit(title, 200, mono(9)), accent, h)
+            self.map_box = None
+            return corners
 
-        def show_history(self, history, seconds=None, menu=None):
+        def _page_open(self, seconds, frame, opened):
+            self._show(seconds)
+            if frame:
+                self.chain.start(16, frame)
+            if opened:
+                self._play("open")
+
+        def _key_bar(self, pairs, y):
+            """Keys with their labels on one line, spread over the full width."""
+            c = self.cv
+            room = OW - 32.0
+
+            def needs(pt):
+                return [_width_mono(k, pt) + 16 + _width_mono(t, pt) for k, t in pairs]
+            pt = 9 if sum(needs(9)) + 28 <= room else 8
+            gap = max(8.0, (room - sum(needs(pt))) / max(1, len(pairs) - 1))
+            cut = max(0.0, sum(needs(pt)) + 8.0 * (len(pairs) - 1) - room) / max(1, len(pairs))
+            x = 16.0
+            for key, label in pairs:
+                kw = _width_mono(key, pt) + 10
+                lw = max(20.0, _width_mono(label, pt) - cut)
+                c.create_rectangle(x, y - 9, x + kw, y + 9, outline=LINE, fill=SURFACE)
+                c.create_text(x + kw / 2.0, y, text=key, fill=CYAN, font=(FONT_MONO, pt, "bold"))
+                c.create_text(x + kw + 6, y, anchor="w", text=_fit(label, lw + 0.5, mono(pt)), fill=WHITE,
+                              font=(FONT_MONO, pt))
+                x += kw + 6 + lw + gap
+
+        def _cursor(self, x, y, color):
+            self.cv.create_polygon(x, y - 5, x + 8, y, x, y + 5, fill=color, outline="")
+
+        def show_menu(self, menu, seconds=None):
+            opened = not self.visible
             self._stop()
-            self.view = "history"
+            self.view = "menu"
             c = self.cv
-            h = OH + MENU_H if menu else OH
-            c.delete("all")
-            self._resize(h)
-            self.glow_img = None
-            c.create_rectangle(GX, GY, GX + G, GY + G, outline=LINE, fill=SURFACE)
-            self.map_box = MAP_RECT
-            for k in range(1, 26):
-                c.create_line(GX + k * CELL, GY + 1, GX + k * CELL, GY + G - 1, fill=GRID_LINE)
-                c.create_line(GX + 1, GY + k * CELL, GX + G - 1, GY + k * CELL, fill=GRID_LINE)
-            c.create_rectangle(1, 1, OW - 2, h - 2, outline=LINE, width=1)
-            for (x, y, dx, dy) in ((2, 2, 1, 1), (OW - 3, 2, -1, 1), (2, h - 3, 1, -1), (OW - 3, h - 3, -1, -1)):
-                c.create_line(x, y, x + dx * 18, y, fill=CYAN, width=2)
-                c.create_line(x, y, x, y + dy * 18, fill=CYAN, width=2)
-            c.create_text(16, 18, anchor="w", text="MAP-ANALYZER", fill=CYAN, font=(FONT_MONO, 11, "bold"))
-            c.create_text(OW - 16, 18, anchor="e", text=tr("history"), fill=MUTED, font=(FONT_MONO, 9))
-            c.create_line(12, 34, OW - 12, 34, fill=LINE)
-            self._map_labels(tr("world_map"))
-            entries = history[:5]
-            if entries:
-                c.create_text(16, 50, anchor="w", text=tr("history_sub", n=len(entries)), fill=CYAN,
-                              font=(FONT_MONO, 9, "bold"))
-            else:
-                c.create_text(16, 118, anchor="w", text=_fit(tr("no_scan_yet"), LEFT_EDGE - 16, display(16)),
-                              fill=AMBER_COLOR, font=(FONT_DISPLAY, 16, "bold"))
-                c.create_text(16, 146, anchor="nw", text=tr("no_scan_sub"), fill=MUTED, font=(FONT_MONO, 9),
-                              width=LEFT_EDGE - 24)
-            rows = []
-            for i, e in enumerate(entries):
-                tag = "zeile%d" % i
-                y = 66 + i * 52
-                col = CYAN if e["sure"] else AMBER_COLOR
-                kt = e["grid"] + ("" if e["sure"] else " ?")
-                c.create_rectangle(8 - 16, y, 276 - 16, y + 46, outline=CYAN if i == 0 else LINE,
-                                   fill=SURFACE if i == 0 else BG, tags=tag)
-                if e["sure"]:
-                    c.create_oval(13 - 16, y + 10, 39 - 16, y + 36, outline=col, width=2, tags=tag)
-                else:
-                    c.create_line(*_circle(26 - 16, y + 23, 13, 32), fill=col, width=2, dash=(3, 2), tags=tag)
-                c.create_text(26 - 16, y + 23, text=str(i + 1), fill=col, font=(FONT_MONO, 8, "bold"), tags=tag)
-                nb = (268 - 48 - _width_mono(kt, 13) - 8) * 0.88
-                c.create_text(48 - 16, y + 14, anchor="w", text=_fit(e["name"], nb, mono(10)), fill=WHITE,
-                              font=(FONT_MONO, 10, "bold"), tags=tag)
-                c.create_text(48 - 16, y + 33, anchor="w", text=_fit(e["region"], 150, mono(9)), fill=MUTED,
-                              font=(FONT_MONO, 9), tags=tag)
-                c.create_text(268 - 16, y + 14, anchor="e", text=kt, fill=col,
-                              font=(FONT_MONO, 13, "bold"), tags=tag)
-                c.create_text(268 - 16, y + 33, anchor="e", text=e["time"], fill=MUTED, font=(FONT_MONO, 9),
-                              tags=tag)
-                rows.append((tag, [-16.0]))
-            if menu:
-                self._menu_panel(menu, h)
-            else:
-                c.create_text(16, OH - 16, anchor="w", text=_fit(tr("history_footer"), (OW - 32) * 0.88, mono(8)),
-                              fill=MUTED, font=(FONT_MONO, 8))
+            rows_h = len(menu["items"]) * MENU_ROW
+            h = MENU_REST + rows_h
+            self._page_frame(menu["title"], CYAN, h)
+            c.create_text(130, 18, anchor="w", text=menu["version"], fill=MUTED, font=(FONT_MONO, 8))
+            x = 130 + _width_mono(menu["version"], 8) + 14
+            for label, value in menu["status"][3:4]:
+                room = OW - 32 - min(200, _width_mono(menu["title"], 9)) - x
+                value = _fit(value, room, mono(8))
+                label = _fit(label, max(26, room - _width_mono(value, 8) - 8), mono(8))
+                c.create_text(x, 18, anchor="w", text=label, fill=MUTED, font=(FONT_MONO, 8))
+                c.create_text(x + _width_mono(label, 8) + 8, 18, anchor="w", text=value, fill=CYAN,
+                              font=(FONT_MONO, 8, "bold"))
 
-            # Route, oldest scan first, newest last; points numbered, unsure ones hollow
-            pts = []
+            # The rows
+            for i, it in enumerate(menu["items"]):
+                y0 = MENU_TOP + i * MENU_ROW
+                y = y0 + 19
+                on = it["selected"]
+                c.create_rectangle(16, y0, OW - 16, y0 + MENU_ROW_H, outline=CYAN if on else LINE,
+                                   fill=CYAN if on else SURFACE, width=2 if on else 1)
+                if on:
+                    self._cursor(25, y, BG)
+                room = 400 - 42
+                if it["key"]:
+                    cap = _width_mono(it["key"], 9) + 12
+                    c.create_rectangle(404 - cap, y - 10, 404, y + 10, outline=BG if on else LINE,
+                                       fill=CYAN if on else BG)
+                    c.create_text(404 - cap / 2.0, y, text=it["key"], fill=BG if on else MUTED,
+                                  font=(FONT_MONO, 9, "bold"))
+                    room -= cap + 8
+                elif it["id"] == "history":         # one mark per place, like the gauge on the history page
+                    room = 252
+                    for k in range(menu["history"]["max"]):
+                        x = 304 + k * 100.0 / menu["history"]["max"]
+                        full = k < menu["history"]["count"]
+                        col = (BG if full else _mix(CYAN, BG, 0.3)) if on else (CYAN if full else LINE)
+                        c.create_line(x, y - 5, x, y + 5, fill=col, width=3)
+                pt = next((p for p in (12, 11, 10, 9) if _width_mono(it["label"], p) <= room), 9)
+                c.create_text(42, y, anchor="w", text=_fit(it["label"], room, mono(pt)), fill=BG if on else WHITE,
+                              font=(FONT_MONO, pt, "bold"))
+                if it["value"]:
+                    vt = next((p for p in (11, 10, 9) if _width_mono(it["value"], p) <= 112), 8)
+                    c.create_text(OW - 28, y, anchor="e", text=_fit(it["value"], 112, mono(vt)),
+                                  fill=BG if on else CYAN, font=(FONT_MONO, vt, "bold"))
+
+            # The keys that have no row of their own
+            self._key_bar(menu["keys"], 63 + rows_h)
+            c.create_line(12, h - BAR_H, OW - 12, h - BAR_H, fill=LINE)
+            self._key_bar(menu["nav"], h - 20)
+            self._page_open(seconds, None, opened)
+
+        def _sort_symbol(self, sort, x, y, color):
+            """Rising bars, falling bars or a route through four points."""
+            c = self.cv
+            if sort == "route":
+                pts = ((-18, 6), (-6, -6), (6, 5), (18, -7))
+                c.create_line(*[v for dx, dy in pts for v in (x + dx, y + dy)], fill=color, width=2)
+                for dx, dy in pts:
+                    c.create_oval(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3, outline="", fill=color)
+                return
+            for k in range(4):
+                tall = 4 + 4 * (k if sort == "old" else 3 - k)
+                c.create_line(x - 12 + 8 * k, y + 8, x - 12 + 8 * k, y + 8 - tall, fill=color, width=5)
+
+        def _instruments(self, hist):
+            """Right of the map: fill level, length, and the two actions."""
+            c = self.cv
+            x0, x1 = IX0, IX1
+            text = tr("hist_count", n=hist["count"], max=hist["max"])
+            pt = next((p for p in (11, 10, 9) if _width_mono(text, p) <= x1 - x0), 8)
+            c.create_text(x0, 57, anchor="w", text=_fit(text, x1 - x0, mono(pt)), fill=WHITE,
+                          font=(FONT_MONO, pt, "bold"))
+            step = (x1 - x0 + 2.0) / hist["max"]
+            for k in range(hist["max"]):
+                full = k < hist["count"]
+                c.create_rectangle(x0 + k * step, 72, x0 + (k + 1) * step - 2, 82, outline=CYAN if full else LINE,
+                                   fill=CYAN if full else SURFACE)
+            if hist["length"] is not None:
+                text = tr("hist_length", d=int(round(hist["length"])))
+                pt = next((p for p in range(13, 9, -1) if _width_display(text, p) <= (x1 - x0) * 0.96), 10)
+                c.create_text(x0, 105, anchor="w", text=_fit(text, x1 - x0, display(pt)), fill=CYAN,
+                              font=(FONT_DISPLAY, pt, "bold"))
+            else:
+                c.create_line(x0, 105, x0 + 24, 105, fill=LINE, width=2)
+
+            for act in hist["actions"]:
+                if act["id"] == "sort":
+                    self._sort_box(act, hist)
+                else:
+                    self._clear_box(act)
+
+        def _sort_box(self, act, hist):
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, SORT_Y0, SORT_Y1
+            on = act["selected"]
+            c.create_rectangle(x0, y0, x1, y1, outline=CYAN if on else LINE, fill=SURFACE, width=2 if on else 1)
+            c.create_rectangle(x0, y0, x1, y0 + 26, outline=CYAN if on else LINE, fill=CYAN if on else BG)
+            if on:
+                self._cursor(x0 + 10, y0 + 13, BG)
+            c.create_text(x0 + 25, y0 + 13, anchor="w", text=_fit(act["label"], x1 - x0 - 35, mono(11)),
+                          fill=BG if on else WHITE, font=(FONT_MONO, 11, "bold"))
+            value = act["value"] or hist["sort_label"]
+            room = (x1 - x0 - 24) * 0.98
+            pt = next((p for p in (14, 13, 12) if _width_display(value, p) <= room), 11)
+            c.create_text(x0 + 12, y0 + 47, anchor="w", text=_fit(value, room, display(pt)), fill=CYAN,
+                          font=(FONT_DISPLAY, pt, "bold"))
+            for k, sort in enumerate(("old", "new", "route")):
+                tx = x0 + 9 + k * 66
+                active = sort == hist["sort"]
+                c.create_rectangle(tx, y1 - 41, tx + 60, y1 - 9, outline=CYAN if active else LINE,
+                                   fill=CYAN if active else BG)
+                self._sort_symbol(sort, tx + 30, y1 - 25, BG if active else MUTED)
+
+        def _clear_box(self, act):
+            """At rest a quiet line; the first question is amber, the second red with hazard stripes."""
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, CLEAR_Y0, CLEAR_Y1
+            ask = act["confirm"]
+            on = act["selected"]
+            if not ask:
+                c.create_rectangle(x0, y0, x1, y1, outline=CYAN if on else LINE, fill=CYAN if on else SURFACE,
+                                   width=2 if on else 1)
+                if on:
+                    self._cursor(x0 + 10, (y0 + y1) / 2.0, BG)
+                pt, lines = _fit_lines(act["label"], x1 - x0 - 35, (11, 10, 9, 8), mono, 2)
+                for k, line in enumerate(lines):
+                    y = (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 18
+                    c.create_text(x0 + 25, y, anchor="w", text=line, fill=BG if on else WHITE,
+                                  font=(FONT_MONO, pt, "bold"))
+                return
+            col = AMBER_COLOR if ask == 1 else RED
+            c.create_rectangle(x0, y0, x1, y1, outline=col if ask == 1 else WHITE, fill=col, width=2)
+            if ask == 2:                            # hazard band above the text, which keeps the full width
+                for x in range(int(x0) + 4, int(x1) - 16, 17):
+                    c.create_polygon(x + 6, y0 + 3, x + 14, y0 + 3, x + 8, y0 + 11, x, y0 + 11, fill=BG, outline="")
+            pt, lines = _fit_lines(act["label"], x1 - x0 - 16, (11, 10, 9), mono, 2)
+            cut = act["label"].find("? ") + 1           # break after the question mark if both halves fit
+            if cut:
+                halves = [act["label"][:cut], act["label"][cut + 1:]]
+                fits = [p for p in (11, 10, 9) if max(_width_mono(t, p) for t in halves) <= x1 - x0 - 16]
+                if fits and fits[0] >= pt:
+                    pt, lines = fits[0], halves
+            for k, line in enumerate(lines):
+                y = y0 + (30 if ask == 1 else 35) + (k - (len(lines) - 1) / 2.0) * 16
+                c.create_text((x0 + x1) / 2.0, y, text=line, fill=BG, font=(FONT_MONO, pt, "bold"))
+            # three presses, the ones already made are filled
+            for k in range(3):
+                x = (x0 + x1) / 2.0 - 57 + k * 40
+                c.create_rectangle(x, y1 - 11, x + 34, y1 - 5, outline=BG, fill=BG if k < ask else col)
+
+        def _chart(self, entries):
+            """World map with the route; returns the points in list order."""
+            c = self.cv
+            x1, y1 = MX + MG, MY + MG
+            c.create_rectangle(MX, MY, x1, y1, outline=LINE, fill=SURFACE)
+            self.map_box = (MX, MY, x1, y1)
+            for k in range(1, 26):
+                c.create_line(MX + k * MC, MY + 1, MX + k * MC, y1 - 1, fill=GRID_LINE)
+                c.create_line(MX + 1, MY + k * MC, x1 - 1, MY + k * MC, fill=GRID_LINE)
+            for k in (0, 5, 10, 15, 20, 25):
+                c.create_text(MX + k * MC + MC / 2.0, y1 + 11, text=chr(65 + k), fill=MUTED, font=(FONT_MONO, 8))
+                c.create_text(MX - 6, MY + k * MC + MC / 2.0, anchor="e", text=str(k + 1), fill=MUTED,
+                              font=(FONT_MONO, 8))
+            spots = []
             for i, e in enumerate(entries):
                 z = _cell(e["grid"])
                 if z:
-                    pts.append((GX + z[0] * CELL + CELL / 2.0, GY + z[1] * CELL + CELL / 2.0, i, e["sure"]))
-            pts.reverse()
-            n_seg = max(1, len(pts) - 1)
-            seg_ms = 500.0 / n_seg
-            segments = []
-            for (x1, y1, _, _), (x2, y2, _, _) in zip(pts, pts[1:]):
-                segments.append((c.create_line(x1, y1, x1, y1, fill=MUTED, dash=(2, 3), state="hidden"),
-                                 x1, y1, x2, y2))
-            points = []
-            for j, (x, y, i, is_sure) in enumerate(pts):
-                col = CYAN if is_sure else AMBER_COLOR
-                ping = c.create_oval(x - 4, y - 4, x + 4, y + 4, outline=col, width=1, state="hidden")
-                parts = []
-                if i == 0:
-                    parts.append(c.create_oval(x - 15, y - 15, x + 15, y + 15, outline=col, width=1, state="hidden"))
-                if is_sure:
-                    parts.append(c.create_oval(x - 11, y - 11, x + 11, y + 11, outline=col, width=2, fill=col,
-                                               state="hidden"))
-                else:
-                    parts.append(c.create_oval(x - 12, y - 12, x + 12, y + 12, outline="", fill=SURFACE, state="hidden"))
-                    parts.append(c.create_line(*_circle(x, y, 12, 32), fill=col, width=1, dash=(3, 2), state="hidden"))
-                parts.append(c.create_text(x, y, text=str(i + 1), fill=BG if is_sure else col,
-                                           font=(FONT_MONO, 8, "bold"), state="hidden"))
-                points.append((j * seg_ms if len(pts) > 1 else 0.0, x, y, ping, parts, _steps(col), [0]))
+                    spots.append((MX + z[0] * MC + MC / 2.0, MY + z[1] * MC + MC / 2.0, i))
+            pts = [(x, y) for x, y, _ in spots]
+            # sonar rings spread from the start of the voyage (or from the middle of an empty map)
+            ox, oy = pts[0] if pts else (MX + MG / 2.0, MY + MG / 2.0)
+            for k, r in enumerate((30, 62, 98, 138, 182)):
+                for arc in _arcs(ox, oy, r, self.map_box):
+                    c.create_line(*arc, fill=_mix(SURFACE, CYAN, 0.30 - 0.045 * k))
+            if not pts:
+                return pts
 
-            def frame(t):
-                for i, (tag, offset) in enumerate(rows):
-                    p = (t - 40 * i) / 180.0
-                    target = -16.0 * (1.0 - _ease_out(p))
-                    if abs(target - offset[0]) > 0.01:
-                        c.move(tag, target - offset[0], 0)
-                        offset[0] = target
-                for j, (lin, x1, y1, x2, y2) in enumerate(segments):
-                    p = (t - j * seg_ms) / seg_ms
-                    if 0 < p <= 1.0 + 16.0 / seg_ms:
-                        p = min(1.0, p)
-                        c.coords(lin, x1, y1, x1 + (x2 - x1) * p, y1 + (y2 - y1) * p)
-                        c.itemconfig(lin, state="normal")
-                for t0, x, y, ping, parts, st, phase in points:
-                    if t >= t0:
-                        if phase[0] == 0:           # 0 hidden, 1 ping running, 2 done
-                            for k in parts:
-                                c.itemconfig(k, state="normal")
-                            phase[0] = 1
-                        p = (t - t0) / 240.0
-                        if p < 1:
-                            r = 11 + 9 * _ease_out(p)
-                            c.coords(ping, x - r, y - r, x + r, y + r)
-                            c.itemconfig(ping, state="normal", outline=st[min(3, int(p * 4))])
-                        elif phase[0] == 1:
-                            c.itemconfig(ping, state="hidden")
-                            phase[0] = 2
-                return t < 800
-            self._show(seconds)
-            self.chain.start(16, frame)
-            self._play("open")
+            last = len(pts) - 1
+
+            def tone(i, low):
+                return _mix(CYAN, _mix(SURFACE, CYAN, low), i / float(max(1, last)))
+            # bright at the start, dim towards the end; thin, so that every leg stays readable
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                c.create_line(p[0], p[1], q[0], q[1], fill=tone(i, 0.42), width=3 if i * 4 < last else 2)
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < 30:
+                    continue
+                ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+                ax, ay = p[0] + ux * (d * 0.5 + 4), p[1] + uy * (d * 0.5 + 4)
+                c.create_polygon(ax, ay, ax - 10 * ux - 5 * uy, ay - 10 * uy + 5 * ux, ax - 10 * ux + 5 * uy,
+                                 ay - 10 * uy - 5 * ux, fill=tone(i, 0.6), outline="")
+
+            ends = [i == 0 or i == last for i in range(len(pts))]
+            labels = [str(i + 1) for _, _, i in spots]
+            fonts = [12 if e else 10 for e in ends]
+            sizes = [(_width_mono(t, f) + 3, 19 if f == 12 else 16) for t, f in zip(labels, fonts)]
+            radii = [8 if e else 4.5 for e in ends]
+            where = _place_numbers(pts, sizes, radii, self.map_box)
+            for (px, py), (x, y), r, (w, hh) in zip(pts, where, radii, sizes):
+                if math.hypot(x - px, y - py) > r + max(w, hh) / 2.0 + 6:
+                    c.create_line(px, py, x, y, fill=MUTED)
+            for (x, y), (w, hh) in zip(where, sizes):
+                c.create_rectangle(x - w / 2.0, y - hh / 2.0, x + w / 2.0, y + hh / 2.0, outline="", fill=SURFACE)
+            for i, (x, y) in enumerate(pts):
+                if i == last and last:                  # the end is a square, the start a ringed disc
+                    c.create_polygon(x - 6, y - 6, x + 6, y - 6, x + 6, y + 6, x - 6, y + 6, fill=SURFACE,
+                                     outline=WHITE, width=2)
+                elif i == 0:
+                    c.create_oval(x - 8, y - 8, x + 8, y + 8, outline=WHITE, width=2, fill=SURFACE)
+                r = 4.5 if i == 0 else 3 if i == last else 4.5
+                c.create_oval(x - r, y - r, x + r, y + r, outline="", fill=CYAN if i == 0 else tone(i, 0.7))
+            for (x, y), t, f, e in zip(where, labels, fonts, ends):
+                c.create_text(x, y, text=t, fill=WHITE, font=(FONT_MONO, f, "bold"))
+            return pts
+
+        def _logbook(self, entries, empty):
+            """Two even columns of up to five islands: name, then square, region and time."""
+            c = self.cv
+            n = len(entries)
+            rows = (n + 1) // 2
+            pitch = LOG_ROW
+            free = LY + rows * pitch
+            if LY + LH - free >= 50:                # open water below a short list: sonar rings instead of blank lines
+                box = (14, free + 8 if n else LY, OW - 14, LY + LH)
+                for k, r in enumerate((36, 78, 124, 174, 230)):
+                    for arc in _arcs(OW / 2.0, LY + LH, r, box):
+                        c.create_line(*arc, fill=_mix(BG, CYAN, 0.24 - 0.04 * k))
+            if not n:
+                head, sub = empty
+                pt = next((p for p in (20, 19, 18, 17, 16, 15, 14) if _width_display(head, p) <= OW - 60), 13)
+                c.create_text(OW / 2.0, LY + 66, text=_fit(head, OW - 60, display(pt)), fill=CYAN,
+                              font=(FONT_DISPLAY, pt, "bold"))
+                c.create_text(OW / 2.0, LY + 102, text=_fit(sub, OW - 40, mono(10)), fill=WHITE, font=(FONT_MONO, 10))
+                return
+            for i, e in enumerate(entries):
+                x = 14 + 270 * (i // rows)
+                top = LY + (i % rows) * pitch
+                y = top + pitch / 2.0
+                if i % rows == 0:
+                    c.create_line(x, top, x + 262, top, fill=LINE)
+                c.create_line(x, top + pitch, x + 262, top + pitch, fill=LINE if i % rows == rows - 1 else GRID_LINE)
+                num = BG if i == 0 else WHITE if i == n - 1 else\
+                    _mix(CYAN, _mix(SURFACE, CYAN, 0.86), i / float(max(1, n - 1)))
+                if i == 0:
+                    c.create_oval(x, y - 11, x + 22, y + 11, outline="", fill=CYAN)
+                elif i == n - 1:
+                    c.create_polygon(x + 1, y - 8, x + 21, y - 8, x + 21, y + 8, x + 1, y + 8, fill=SURFACE,
+                                     outline=WHITE)
+                c.create_text(x + 11, y, text=str(i + 1), fill=num, font=(FONT_MONO, 10, "bold"))
+                sure = e.get("sure", True)
+                grid = e["grid"] + ("" if sure else "?")
+                gw = _width_mono(grid, 11)
+                pt = next((p for p in (12, 11) if _width_mono(e["name"], p) <= 233), 10)
+                c.create_text(x + 27, y - 10, anchor="w", text=_fit(e["name"], 233, mono(pt)), fill=WHITE,
+                              font=(FONT_MONO, pt))
+                c.create_text(x + 27, y + 10, anchor="w", text=grid, fill=CYAN if sure else AMBER_COLOR,
+                              font=(FONT_MONO, 11, "bold"))
+                c.create_text(x + 27 + gw + 10, y + 10, anchor="w", text=_fit(e["region"], 180 - gw, mono(9)), fill=MUTED,
+                              font=(FONT_MONO, 9))
+                c.create_text(x + 260, y + 10, anchor="e", text=e["time"], fill=MUTED, font=(FONT_MONO, 9))
+
+        def show_history(self, entries, seconds=None, menu=None):
+            entries = list(entries)[:sma.HISTORY_MAX]
+            hist = (menu or {}).get("history") or {
+                "count": len(entries), "max": sma.HISTORY_MAX, "sort": None, "sort_label": "", "length": None,
+                "actions": [], "empty": ("", "")}
+            key = (hist["sort"], tuple(e["grid"] for e in entries))
+            opened = not self.visible
+            # moving between the two actions redraws the page without the entrance
+            entering = opened or self.view != "history" or key != self.route_key
+            self._stop()
+            self.view = "history"
+            self.route_key = key
+            c = self.cv
+            ask = max([a["confirm"] for a in hist["actions"]] or [0])
+            accent = (CYAN, AMBER_COLOR, RED)[ask]
+            # a question colours the frame and its own box; the voyage keeps its colour
+            self._page_frame(tr("hist_title"), accent, HIST_PAGE_H)
+            pts = self._chart(entries)
+            self._instruments(hist)
+            self._logbook(entries, hist["empty"])
+            if menu:
+                c.create_line(12, HIST_PAGE_H - BAR_H, OW - 12, HIST_PAGE_H - BAR_H, fill=LINE)
+                self._key_bar(menu["nav"], HIST_PAGE_H - 20)
+
+            # Entrance: one ping from the start, then an echo runs along the route; the picture is complete without it
+            frame = None
+            if entering and pts:
+                ping = c.create_oval(0, 0, 1, 1, outline=CYAN, width=2, state="hidden")
+                echo_dot = c.create_oval(0, 0, 1, 1, outline=WHITE, width=2, state="hidden")
+                legs = [math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:])]
+                total = sum(legs)
+                sx, sy = pts[0]
+                reach = max(8.0, min(34.0, sx - MX, sy - MY, MX + MG - sx, MY + MG - sy))
+
+                def frame(t):
+                    if t >= ENTRANCE_MS:
+                        c.itemconfig(ping, state="hidden")
+                        c.itemconfig(echo_dot, state="hidden")
+                        return False
+                    p = t / 260.0
+                    if p < 1:
+                        r = 4 + (reach - 4) * _ease_out(p)
+                        c.coords(ping, sx - r, sy - r, sx + r, sy + r)
+                        c.itemconfig(ping, state="normal")
+                    else:
+                        c.itemconfig(ping, state="hidden")
+                    if total > 0:
+                        way = total * min(1.0, t / 720.0)
+                        for (p0, p1), leg in zip(zip(pts, pts[1:]), legs):
+                            if way <= leg:
+                                break
+                            way -= leg
+                        f = min(1.0, way / leg) if leg else 1.0
+                        x, y = p0[0] + (p1[0] - p0[0]) * f, p0[1] + (p1[1] - p0[1]) * f
+                        c.coords(echo_dot, x - 6, y - 6, x + 6, y + 6)
+                        c.itemconfig(echo_dot, state="normal")
+                    return True
+            self._page_open(seconds, frame, opened)
 
     # ------------------------------------------------------------------------
     # Intro

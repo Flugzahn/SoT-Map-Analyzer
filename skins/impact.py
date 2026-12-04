@@ -21,6 +21,7 @@ import numpy as np
 from .sound import (SoundBase, glide, highpass, envelope, mix, normalize, noise,
                     sine, lowpass)
 from .frames import FrameChain
+from .sonar import _place_numbers
 
 NAME = "impact"
 TITLE = "Impact"
@@ -39,11 +40,21 @@ GRID_LINE = (36, 36, 41)
 
 F_NAME = "Impact"
 F_COORD = "Bahnschrift"
-F_MONO = "Consolas"              # only used for times of day
+F_MONO = "Consolas"              # times of day and keys (it has the arrows)
 
 W, H = 580, 360
-STRIP_H = 96
-MENU_H = 84                      # F10 menu: the window grows at the bottom by this much
+BAR_H = 40                       # bar with the navigation keys at the bottom of both pages
+MENU_PAGE_H = 364                # menu and "Move overlay", whatever the number of rows
+MENU_TOP, MENU_ROWS_H = 56, 226  # first row, height shared by all rows
+ROW_ON = 66                      # pitch of the selected row
+HIST_PAGE_H = 630                # history page, the same for every number of islands
+MX, MY, MC = 32, 48, 11          # its map: left, top, size of a cell
+MG = MC * 26
+IX0, IX1 = 342, 564              # fill level, length and the two actions: left and right edge
+SORT_Y0 = 138
+CLEAR_Y0, CLEAR_Y1 = 258, 334
+LY, LOG_ROW, LOG_H, LOG_ROWS = 360, 45, 41, 5    # logbook: top, pitch and height of its plates, plates per column
+LOWER = 0.82                     # _estimate_width runs about a fifth wide for lower case
 SLANT = math.tan(math.radians(12))
 
 # Layout of the result view
@@ -90,7 +101,7 @@ def _width_impact(text, pt):
     em = pt * 96 / 72.0
     b = 0.0
     for ch in text:
-        if ch in "MW":
+        if ch in "MW\u0416\u0428\u0429\u042e\u041c\u0424\u042b":
             b += 0.80
         elif ch in "IJ1":
             b += 0.32
@@ -99,6 +110,14 @@ def _width_impact(text, pt):
         else:
             b += 0.60
     return b * em
+
+
+def _width_mono(text, pt):
+    return len(text) * 0.6 * pt * 96 / 72.0
+
+
+def _blend(a, b, f):
+    return "#%02x%02x%02x" % tuple(int(round(u + (v - u) * f)) for u, v in zip(_rgb(a), _rgb(b)))
 
 
 def _parallelogram(x0, y0, x1, y1):
@@ -307,6 +326,8 @@ def setup(sma):
             self.cv.pack()
             self.images = {}
             self.offset = [0, 0]
+            self.route_key = None     # what the history page showed last
+            self.asked = 0            # step of the question it showed last
             r.withdraw()
             r.update_idletasks()
             self._no_focus()
@@ -497,7 +518,7 @@ def setup(sma):
                                tags="ruett")
             # coordinate next to the marker (right, otherwise left), above or below the row
             mtext = grid if sure else grid + "?"
-            tb = _estimate_width(mtext, 9) * 0.92
+            tb = _estimate_width(mtext, 9)
             if cx1 + 9 + tb + 4 <= i1:
                 tx, anchor_side, bx0, bx1 = cx1 + 9, "w", cx1 + 7, cx1 + 9 + tb + 2
             else:
@@ -509,13 +530,12 @@ def setup(sma):
             c.create_text(tx, ty, anchor=anchor_side, text=mtext, fill=accent, font=(F_COORD, 9, "bold"), tags="ruett")
 
         # --- Result
-        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None):
+        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None, note=None):
             side_screen = (self.view == "scanning" and self.visible)     # otherwise the single-screen layout
             inl, name = res[0]
             runner_up = res[1] if len(res) > 1 else (0, "-")
             grid, region = sma.INFO.get(name, ("?", "?"))
-            has_strip = bool(history) and len(history) > 1
-            h = H + STRIP_H if has_strip else H
+            h = H
             self._reset(W, h)
             self.view = "result"
             c = self.cv
@@ -632,6 +652,12 @@ def setup(sma):
             c.create_text(16, 58, anchor="w", text=nlabel, fill=WHITE, font=(F_NAME, nsize), tags="ruett")
             reg = c.create_text(16, 98, anchor="w", text=_short(region, 40), fill=GREY_LIGHT, font=(F_COORD, 11),
                                 state="hidden", tags="ruett")
+            if note:                        # history full: a plate in the gap above the coordinate
+                span = next((p for p in (10, 9) if _estimate_width(note, p) * 0.92 <= 270), 8)
+                text = self._fit(note, 270, lambda t: _estimate_width(t, span) * 0.92)
+                c.create_polygon(*_parallelogram(16, 113, 34 + _estimate_width(text, span) * 0.92, 137), fill=WHITE,
+                                 outline="", tags="ruett")
+                c.create_text(28, 125, anchor="w", text=text, fill=BLACK, font=(F_COORD, span, "bold"), tags="ruett")
             bar = None
             if bar_on:
                 bar = c.create_rectangle(0, ink_box[1] - 1, W, ink_box[3] + 2, fill=WHITE, outline="",
@@ -641,34 +667,7 @@ def setup(sma):
             c.create_text(W - 16, h - 10, anchor="e", text=_short(tr("footer"), 52), fill=GREY_LIGHT,
                           font=(F_COORD, 8), tags="ruett")
 
-            # 5. Strip of recent scans (slams in from 150 to 310 ms)
-            strip_cards = []
-            if has_strip:
-                card_w = (W - 32 - 4 * 10) / 5.0
-                for i, e in enumerate(history[:5]):
-                    x0 = 16 + i * (card_w + 10)
-                    card_y0 = H - 8
-                    ids = []
-                    is_sure = e["sure"]
-                    ids.append(c.create_polygon(*_parallelogram(x0, card_y0, x0 + card_w - 6, card_y0 + 26),
-                                                fill=YELLOW if is_sure else BLACK,
-                                                outline=(WHITE if i == 0 else "") if is_sure else YELLOW,
-                                                width=2, dash=() if is_sure else (4, 3), tags="ruett"))
-                    ids.append(c.create_text(x0 + 10, card_y0 + 13, anchor="w",
-                                             text=e["grid"] + ("" if is_sure else " ?"),
-                                             fill=BLACK if is_sure else YELLOW, font=(F_COORD, 14, "bold"),
-                                             tags="ruett"))
-                    ids.append(c.create_text(x0 + 2, card_y0 + 39, anchor="w", text=_short(e["name"], 15),
-                                             fill=WHITE, font=(F_COORD, 9), tags="ruett"))
-                    ids.append(c.create_text(x0 + 2, card_y0 + 57, anchor="w", text=_short(e["region"], 15),
-                                             fill=GREY_LIGHT, font=(F_COORD, 9), tags="ruett"))
-                    ids.append(c.create_text(x0 + 2, card_y0 + 75, anchor="w", text=e["time"],
-                                             fill=GREY_LIGHT, font=(F_MONO, 9), tags="ruett"))
-                    for n in ids:
-                        c.itemconfig(n, state="hidden")
-                    strip_cards.append([ids, None])
-
-            # 6. Sticker (unsure only): stuck at an angle over the top right corner of the coordinate
+            # 5. Sticker (unsure only): stuck at an angle over the top right corner of the coordinate
             sticker = None
             if not sure:
                 sx, sy = ink_box[2] + 8, ink_box[1] - 31
@@ -678,7 +677,7 @@ def setup(sma):
                                       state="hidden", tags="ruett")
                 sticker = (poly, qmark, sx, sy)
 
-            # 7. Border for 80 ms (yellow, red when unsure), topmost, does not shake
+            # 6. Border for 80 ms (yellow, red when unsure), topmost, does not shake
             border_rects = self._border_frame(accent, W, h)
 
             self._show(seconds)
@@ -760,26 +759,6 @@ def setup(sma):
                             done = False
                     if done:
                         flags["chips"] = False
-                # strip: cards slam in one after another from 150 ms (40 ms apart, each card shakes 2 px)
-                for i, entry in enumerate(strip_cards):
-                    ids, card_offset = entry
-                    t0 = 150 + i * 40
-                    if t < t0:
-                        continue
-                    if card_offset is None:
-                        for n in ids:
-                            c.itemconfig(n, state="normal")
-                        card_offset = [0, 0]
-                        entry[1] = card_offset
-                    if not shake_on:
-                        continue
-                    tick = int((t - t0) // 16)
-                    goal = (2, -1) if tick == 0 else ((-2, 1) if tick == 1 else (0, 0))
-                    mx, my = goal[0] - card_offset[0], goal[1] - card_offset[1]
-                    if mx or my:
-                        for n in ids:
-                            c.move(n, mx, my)
-                        card_offset[0], card_offset[1] = goal
                 # sticker (unsure) from 200 to 320 ms: rotates in
                 if sticker and t >= 200:
                     poly, qmark, sx, sy = sticker
@@ -800,172 +779,423 @@ def setup(sma):
                 return t < 400
             self.chain.start(16, frame)
 
-        # --- History (F10)
-        def _menu_panel(self, menu, h):
-            """F10 menu: slanted yellow key chips in two rows of three, below them the status line as a
-            solid yellow band with black type."""
-            c = self.cv
+        # --- Pages: menu, "Move overlay", history
+        def _fit(self, text, room, span):
+            """Shortens text until span(text) fits into room."""
+            n = len(text)
+            while n > 4 and span(_short(text, n)) > room:
+                n -= 1
+            return _short(text, n)
 
-            def fit(text, pt, room):
-                n = len(text)
-                while n > 4 and _estimate_width(_short(text, n), pt) > room:
-                    n -= 1
-                return _short(text, n)
-            y0 = H - 24
-            c.create_line(16, y0, W - 16, y0, fill=GREY, tags="ruett")
-            c.create_polygon(*_parallelogram(16, y0 - 2, 70, y0 + 1), fill=YELLOW, outline="", tags="ruett")
-            col = (W - 32) / 3.0
-            # one chip width for all keys (the upper estimate runs about a fifth wide for bold Bahnschrift)
-            kw = max(_estimate_width(key, 8) for key, _ in menu["keys"]) * 0.82 + 16
-            for i, (key, label) in enumerate(menu["keys"]):
-                x = 16 + (i % 3) * col
-                y = y0 + 22 + (i // 3) * 26
-                c.create_polygon(*_parallelogram(x, y - 10, x + kw, y + 10), fill=YELLOW, outline="", tags="ruett")
-                c.create_text(x + kw / 2.0 + 1, y, text=key, fill=BLACK, font=(F_COORD, 8, "bold"), tags="ruett")
-                c.create_text(x + kw + 10, y, anchor="w", text=fit(label, 10, (col - kw - 20) / 0.85), fill=WHITE,
-                              font=(F_COORD, 10, "bold"), tags="ruett")
-            b0, b1 = h - 38, h - 14
-            c.create_polygon(*_parallelogram(16, b0, W - 20, b1), fill=YELLOW, outline="", tags="ruett")
-            ys = (b0 + b1) / 2.0
-            vw = _estimate_width(menu["version"], 8)
-            x = 30.0
-            room = W - 30 - vw - 14 - x
-            for i, (label, val) in enumerate(menu["status"]):
-                if i:
-                    c.create_polygon(*_parallelogram(x - 14, ys - 6, x - 10, ys + 6), fill=BLACK, outline="",
-                                     tags="ruett")
-                lab = label.upper()
-                lw = _estimate_width(lab, 8) + 5
-                need = lw + _estimate_width(val, 9)
-                if need > room:
-                    val = fit(val, 9, max(0.0, room - lw))
-                # label and value meet at a fixed gap, whatever the estimate says about the label
-                c.create_text(x + lw - 5, ys, anchor="e", text=lab, fill=BLACK, font=(F_COORD, 8), tags="ruett")
-                c.create_text(x + lw, ys, anchor="w", text=val, fill=BLACK, font=(F_COORD, 9, "bold"), tags="ruett")
-                step = min(need, room) + 24
-                x += step
-                room -= step
-            c.create_text(W - 30, ys, anchor="e", text=menu["version"], fill=BLACK, font=(F_COORD, 8, "bold"),
-                          tags="ruett")
+        def _loud(self, text, room, sizes, caps=True):
+            """(size, text), normally in capitals: the largest size of Impact that fits, shortened only at the
+            smallest."""
+            text = text.upper() if caps else text
+            pt = next((p for p in sizes if _width_impact(text, p) <= room), sizes[-1])
+            return pt, self._fit(text, room, lambda s: _width_impact(s, pt))
 
-        def show_history(self, history, seconds=None, menu=None):
-            h = H + MENU_H if menu else H
-            self._reset(W, h)
-            self.view = "history"
-            c = self.cv
-            entries = history[:5]
-            c.create_text(16, 24, anchor="w", text=_short(tr("history"), 24), fill=WHITE, font=(F_NAME, 20),
-                          tags="ruett")
-            if entries:
-                c.create_text(W - 16, 24, anchor="e", text=_short(tr("history_sub", n=len(entries)).upper(), 30),
-                              fill=GREY_LIGHT, font=(F_COORD, 9), tags="ruett")
-            else:
-                head = tr("no_scan_yet")
-                pt = 28
-                while pt > 18 and _width_impact(head, pt) > 270:
-                    pt -= 2
-                n = len(head)
-                while n > 4 and _width_impact(_short(head, n), pt) > 270:
-                    n -= 1
-                c.create_text(16, 130, anchor="sw", text=_short(head, n), fill=YELLOW, font=(F_NAME, pt),
-                              tags="ruett")
-                c.create_polygon(*_parallelogram(16, 140, 96, 146), fill=YELLOW, outline="", tags="ruett")
-                c.create_text(16, 160, anchor="nw", text=tr("no_scan_sub"), fill=WHITE, font=(F_COORD, 10, "bold"),
-                              width=270, tags="ruett")
-            for i, e in enumerate(entries):
-                y0 = 48 + i * 56
-                is_sure = e["sure"]
-                edge = YELLOW if (i == 0 and is_sure) else (SIGNAL_RED if not is_sure else "")
-                c.create_polygon(*_parallelogram(16, y0, 296, y0 + 50), fill=SURFACE, outline=edge,
-                                 width=2, dash=() if is_sure else (5, 3), tags="ruett")
-                c.create_text(33, y0 + 25, anchor="w", text=str(i + 1), fill=YELLOW, font=(F_NAME, 28), tags="ruett")
-                c.create_text(62, y0 + 15, anchor="w", text=_short(e["name"], 17), fill=WHITE,
-                              font=(F_COORD, 11, "bold"), tags="ruett")
-                c.create_text(62, y0 + 37, anchor="w", text=_short(e["region"], 20), fill=GREY_LIGHT,
-                              font=(F_COORD, 9), tags="ruett")
-                c.create_text(294, y0 + 15, anchor="e", text=e["grid"] + ("" if is_sure else " ?"),
-                              fill=YELLOW if is_sure else SIGNAL_RED, font=(F_COORD, 14, "bold"), tags="ruett")
-                c.create_text(290, y0 + 40, anchor="e", text=e["time"], fill=GREY_LIGHT, font=(F_MONO, 9),
-                              tags="ruett")
-            # large world map, labelled axes, numbered route
-            gx, gy, G = 324, 48, 226
-            self.images["karte"] = self.tk.PhotoImage(data=_ppm(_world_map(G, 0)), format="PPM")
-            c.create_image(gx, gy, anchor="nw", image=self.images["karte"], tags="ruett")
-            c.create_rectangle(gx, gy, gx + G - 1, gy + G - 1, outline=GREY, tags="ruett")
-            self.map_box = (gx, gy, gx + G, gy + G)
-            cw = G / 26.0
-            for k in (0, 5, 10, 15, 20, 25):
-                c.create_text(gx + (k + 0.5) * cw, gy + G + 11, text=chr(65 + k), fill=GREY_LIGHT, font=(F_COORD, 8),
-                              tags="ruett")
-                c.create_text(gx + G + 6, gy + (k + 0.5) * cw, anchor="w", text=str(k + 1), fill=GREY_LIGHT,
-                              font=(F_COORD, 8), tags="ruett")
-            pts = []
-            for i, e in enumerate(entries):
-                z = _cell(e["grid"])
-                if z is None:
-                    continue
-                pts.append((gx + (z[0] + 0.5) * cw, gy + (z[1] + 0.5) * cw, i, e["sure"]))
-            path = list(reversed(pts))          # from oldest to newest
-            lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:])]
-            total = sum(lengths) or 1.0
-            line = None
-            if len(path) > 1:
-                # all points created up front (coords needs the same number of values as at creation)
-                line = c.create_line(*([path[0][0], path[0][1]] * len(path)), fill=YELLOW, width=3, tags="ruett")
-            markers = []
-            for x, y, i, is_sure in path:
-                if is_sure:
-                    # sure: solid yellow, black number
-                    m = c.create_oval(x - 11, y - 11, x + 11, y + 11, fill=YELLOW, outline=BLACK, width=2,
-                                      state="hidden", tags="ruett")
-                    tint = BLACK
-                else:
-                    # unsure: hollow (black), red dashed outline, square
-                    m = c.create_rectangle(x - 11, y - 11, x + 11, y + 11, fill=BLACK, outline=SIGNAL_RED, width=2,
-                                           dash=(3, 2), state="hidden", tags="ruett")
-                    tint = SIGNAL_RED
-                n = c.create_text(x, y, text=str(i + 1), fill=tint, font=(F_COORD, 8, "bold"),
-                                  state="hidden", tags="ruett")
-                markers.append((m, n))
-            if menu:
-                self._menu_panel(menu, h)
-            else:
-                c.create_text(W - 16, H - 14, anchor="e", text=_short(tr("history_footer"), 60), fill=GREY_LIGHT,
-                              font=(F_COORD, 8), tags="ruett")
+        def _open_page(self, seconds, frame, opened):
             self._show(seconds)
-            if self.sound:
+            if frame:
+                self.chain.start(16, frame)
+            if opened and self.sound:
                 self.sound.play("open")
-            if markers:
-                for n in markers[0]:
-                    c.itemconfig(n, state="normal")
+
+        def _key_bar(self, pairs, y):
+            """Keys with their labels on one line, spread over the full width. Keys are set in Consolas, which
+            has the arrows."""
+            c = self.cv
+            room = W - 32.0
+
+            def key_w(key):
+                return _width_mono(key, 9) + 16
+
+            def label_w(text, pt):
+                return _estimate_width(text, pt) * LOWER
+            spare = room - sum(key_w(k) + 8 for k, _ in pairs)
+            pt = next((p for p in (10, 9) if sum(label_w(t, p) for _, t in pairs) + 20 <= spare), 8)
+            cut = max(0.0, sum(label_w(t, pt) for _, t in pairs) + 8.0 * (len(pairs) - 1) - spare) / len(pairs)
+            widths = [max(20.0, label_w(t, pt) - cut) for _, t in pairs]
+            gap = max(8.0, (spare - sum(widths)) / max(1, len(pairs) - 1))
+            x = 16.0
+            for (key, label), lw in zip(pairs, widths):
+                kw = key_w(key)
+                c.create_polygon(*_parallelogram(x, y - 10, x + kw - 4, y + 10), fill=TRACK, outline="", tags="ruett")
+                c.create_text(x + kw / 2.0, y, text=key, fill=YELLOW, font=(F_MONO, 9, "bold"), tags="ruett")
+                c.create_text(x + kw + 8, y, anchor="w", text=self._fit(label, lw + 0.5, lambda s: label_w(s, pt)),
+                              fill=WHITE, font=(F_COORD, pt, "bold"), tags="ruett")
+                x += kw + 8 + lw + gap
+
+        def _foot(self, menu, h):
+            self.cv.create_line(16, h - BAR_H, W - 16, h - BAR_H, fill=GREY, tags="ruett")
+            self._key_bar(menu["nav"], h - 20)
+
+        def show_menu(self, menu, seconds=None):
+            opened = not self.visible
+            self._reset(W, MENU_PAGE_H)
+            self.view = "menu"
+            c = self.cv
+            x1 = W - 16
+            c.create_text(x1, 28, anchor="e", text=menu["version"], fill=GREY_LIGHT, font=(F_COORD, 9), tags="ruett")
+            x1 -= _estimate_width(menu["version"], 9) + 14
+            for label, value in menu["status"][3:4]:
+                vw = _estimate_width(value, 9)
+                c.create_text(x1, 28, anchor="e", text=value, fill=YELLOW, font=(F_COORD, 9, "bold"), tags="ruett")
+                x1 -= vw + 4
+                lab = self._fit(label, 100, lambda s: _estimate_width(s, 9) * LOWER)
+                c.create_text(x1, 28, anchor="e", text=lab, fill=GREY_LIGHT, font=(F_COORD, 9), tags="ruett")
+                x1 -= _estimate_width(lab, 9) * LOWER + 12
+            pt, title = self._loud(menu["title"], x1 - 16, (26, 24, 22, 20, 18, 16, 14))
+            c.create_text(16, 28, anchor="w", text=title, fill=WHITE, font=(F_NAME, pt), tags="ruett")
+
+            # The selected row is the hit: taller, yellow, from edge to edge. The others share the rest.
+            items = menu["items"]
+            pitch = (MENU_ROWS_H - ROW_ON) / float(max(1, len(items) - 1))
+            y0 = float(MENU_TOP)
+            for it in items:
+                on = it["selected"]
+                rh = (ROW_ON if on else min(pitch, 60.0)) - 6
+                y = y0 + rh / 2.0
+                tint = BLACK if on else WHITE
+                if on:
+                    box = _parallelogram(-30, y0, W + 30, y0 + rh)
+                else:
+                    box = _parallelogram(16, y0, W - 16 - rh * SLANT, y0 + rh)
+                c.create_polygon(*box, fill=YELLOW if on else SURFACE, outline="", tags="ruett")
+                room, value_room = 420 - 40, 116
+                if it["key"]:
+                    cap = _width_mono(it["key"], 9) + 18
+                    c.create_polygon(*_parallelogram(420 - cap, y - 10, 416, y + 10), fill=BLACK if on else TRACK,
+                                     outline="", tags="ruett")
+                    c.create_text(420 - cap / 2.0, y, text=it["key"], fill=YELLOW if on else GREY_LIGHT,
+                                  font=(F_MONO, 9, "bold"), tags="ruett")
+                    room -= cap + 8
+                elif it["id"] == "history" and menu.get("history"):      # one mark per place
+                    count, places = menu["history"]["count"], menu["history"]["max"]
+                    step = 110.0 / places
+                    room = 420 - 110 - 12 - 40
+                    for k in range(places):
+                        x = 310 + k * step
+                        full = k < count
+                        col = (BLACK if full else "#cbb600") if on else (YELLOW if full else TRACK)
+                        c.create_polygon(*_parallelogram(x, y - 7, x + step - 5, y + 7), fill=col, outline="",
+                                         tags="ruett")
+                elif it["value"]:
+                    room, value_room = 300, 198
+                pt, text = self._loud(it["label"], room, (24, 22, 20, 18, 17, 16, 15, 14, 13, 12, 11) if on
+                                      else (16, 15, 14, 13, 12, 11, 10, 9))
+                lines = [text]
+                if on and pt < 18:                      # a long label keeps its weight on two lines
+                    pt, lines = self._loud_lines(it["label"], room, (18, 17, 16, 15, 14, 13, 12, 11))
+                for k, text in enumerate(lines):
+                    c.create_text(40, y + (k - (len(lines) - 1) / 2.0) * 26, anchor="w", text=text, fill=tint,
+                                  font=(F_NAME, pt), tags="ruett")
+                if it["value"]:
+                    pt, text = self._loud(it["value"], value_room, (20, 18, 16, 14, 12, 11, 10) if on
+                                          else (15, 14, 13, 12, 11, 10), caps=False)
+                    c.create_text(W - 32, y, anchor="e", text=text, fill=BLACK if on else YELLOW,
+                                  font=(F_NAME, pt), tags="ruett")
+                y0 += ROW_ON if on else min(pitch, 60.0)
+            self._key_bar(menu["keys"], MENU_PAGE_H - BAR_H - 20)
+            self._foot(menu, MENU_PAGE_H)
+            frame = None
+            if opened:
+                frame = self._landing(YELLOW, MENU_PAGE_H, (), 0)
+            self._open_page(seconds, frame, opened)
+
+        def _landing(self, tint, h, pts, cool_ms):
+            """Impact of a page: border for 80 ms and a short shake; the route starts white-hot and cools down
+            from its first island to the last. Returns the frame function."""
+            c = self.cv
+            border = self._border_frame(tint, W, h)
+            legs = [math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:])]
+            total = sum(legs)
+            hot = None
+            if total > 0:
+                hot = c.create_line(*[v for p in pts for v in p], fill=WHITE, width=3, tags="ruett")
+            shake = ((4, -3), (-3, 2), (2, -1), (-1, 1), (0, 0))
 
             def frame(t):
-                k = min(1.0, t / 400.0)
-                goal = total * k
-                line_pts = [path[0][0], path[0][1]]
-                walked = 0.0
-                reached = 0
-                for j, L in enumerate(lengths):
-                    a, b = path[j], path[j + 1]
-                    if walked + L <= goal + 1e-6:
-                        line_pts += [b[0], b[1]]
-                        walked += L
-                        reached = j + 1
-                    else:
-                        f = (goal - walked) / L if L else 0
-                        line_pts += [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+                if t >= 80:
+                    for n in border:
+                        c.itemconfig(n, state="hidden")
+                i = int(t // 16)
+                self._shake(*(shake[i] if i < len(shake) else (0, 0)))
+                if hot is None:
+                    return t < 96
+                if t >= cool_ms:
+                    c.itemconfig(hot, state="hidden")
+                    return False
+                # the part of the line already passed collapses onto the current point
+                way = total * t / float(cool_ms)
+                ox, oy = self.offset
+                for j, leg in enumerate(legs):
+                    if way <= leg and leg:
                         break
-                if line is not None:
-                    while len(line_pts) < 2 * len(path):
-                        line_pts += line_pts[-2:]
-                    c.coords(line, *line_pts)
-                for j in range(reached + 1):
-                    for n in markers[j]:
-                        if c.itemcget(n, "state") == "hidden":
-                            c.itemconfig(n, state="normal")
-                return t < 400
-            if line is not None:
-                self.chain.start(16, frame)
+                    way -= leg
+                f = min(1.0, max(0.0, way / legs[j])) if legs[j] else 1.0
+                x = pts[j][0] + (pts[j + 1][0] - pts[j][0]) * f
+                y = pts[j][1] + (pts[j + 1][1] - pts[j][1]) * f
+                rest = [(x, y)] * (j + 1) + list(pts[j + 1:])
+                c.coords(hot, *[v for px, py in rest for v in (px + ox, py + oy)])
+                return True
+            return frame
+
+        def _sort_symbol(self, sort, x, y, color):
+            """Rising bars, falling bars or a route through four points."""
+            c = self.cv
+            if sort == "route":
+                pts = ((-18, 6), (-6, -6), (6, 5), (18, -7))
+                c.create_line(*[v for dx, dy in pts for v in (x + dx, y + dy)], fill=color, width=3, tags="ruett")
+                for dx, dy in pts:
+                    c.create_oval(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3, outline="", fill=color,
+                                  tags="ruett")
+                return
+            for k in range(4):
+                tall = 5 + 4 * (k if sort == "old" else 3 - k)
+                c.create_polygon(*_parallelogram(x - 17 + 9 * k, y + 8 - tall, x - 11 + 9 * k, y + 8), fill=color,
+                                 outline="", tags="ruett")
+
+        def _instruments(self, hist):
+            """Right of the map: fill level, length, and the two actions."""
+            c = self.cv
+            x0, x1 = IX0, IX1
+            pt, text = self._loud(tr("hist_count", n=hist["count"], max=hist["max"]), x1 - x0, (16, 15, 14, 13, 12, 11))
+            c.create_text(x0, 60, anchor="w", text=text, fill=WHITE, font=(F_NAME, pt), tags="ruett")
+            step = (x1 - x0) / float(hist["max"])
+            for k in range(hist["max"]):
+                c.create_polygon(*_parallelogram(x0 + k * step, 76, x0 + (k + 1) * step - 6, 88),
+                                 fill=YELLOW if k < hist["count"] else TRACK, outline="", tags="ruett")
+            if hist["length"] is not None:
+                pt, text = self._loud(tr("hist_length", d=int(round(hist["length"]))), x1 - x0,
+                                      (26, 24, 22, 20, 18, 16, 14))
+                c.create_text(x0, 115, anchor="w", text=text, fill=YELLOW, font=(F_NAME, pt), tags="ruett")
+            else:
+                c.create_polygon(*_parallelogram(x0, 110, x0 + 60, 116), fill=TRACK, outline="", tags="ruett")
+            for act in hist["actions"]:
+                if act["id"] == "sort":
+                    self._sort_panel(act, hist)
+                else:
+                    self._clear_panel(act)
+
+        def _sort_panel(self, act, hist):
+            c = self.cv
+            x0, x1, y0 = IX0, IX1, SORT_Y0
+            on = act["selected"]
+            c.create_polygon(*_parallelogram(x0, y0, x1 - 30 * SLANT, y0 + 30), fill=YELLOW if on else SURFACE,
+                             outline="", tags="ruett")
+            pt, text = self._loud(act["label"], x1 - x0 - 36, (16, 15, 14, 13, 12))
+            c.create_text(x0 + 18, y0 + 15, anchor="w", text=text, fill=BLACK if on else WHITE, font=(F_NAME, pt),
+                          tags="ruett")
+            pt, text = self._loud(act["value"] or hist["sort_label"], x1 - x0, (17, 16, 15, 14, 13, 12, 11))
+            c.create_text(x0, y0 + 49, anchor="w", text=text, fill=YELLOW if on else WHITE, font=(F_NAME, pt),
+                          tags="ruett")
+            tw = (x1 - x0 - 36 * SLANT) / 3.0
+            for k, sort in enumerate(("old", "new", "route")):
+                tx = x0 + k * tw
+                active = sort == hist["sort"]
+                c.create_polygon(*_parallelogram(tx, y0 + 68, tx + tw - 6, y0 + 104),
+                                 fill=YELLOW if active else SURFACE, outline="", tags="ruett")
+                self._sort_symbol(sort, tx + tw / 2.0, y0 + 86, BLACK if active else GREY)
+
+        def _clear_panel(self, act):
+            """At rest a quiet plate; the first question is the white bar, the second red with hazard stripes.
+            Both questions run out of the window on the right."""
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, CLEAR_Y0, CLEAR_Y1
+            ask = act["confirm"]
+            on = act["selected"]
+            s = (y1 - y0) * SLANT
+            mid = (x0 + s + W - 6) / 2.0            # the questions use the plate up to the window edge
+            if not ask:
+                c.create_polygon(*_parallelogram(x0, y0, x1 - s, y1), fill=YELLOW if on else SURFACE, outline="",
+                                 tags="ruett")
+                pt, lines = self._loud_lines(act["label"], x1 - x0 - s - 24, (18, 17, 16, 15, 14, 13, 12, 11))
+                for k, text in enumerate(lines):
+                    y = (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 24
+                    c.create_text(x0 + s + 4, y, anchor="w", text=text, fill=BLACK if on else WHITE,
+                                  font=(F_NAME, pt), tags="ruett")
+                return
+            col = WHITE if ask == 1 else SIGNAL_RED
+            c.create_polygon(*_parallelogram(x0 - 2, y0 - 4, W + 30, y1 + 4), fill=col, outline="", tags="ruett")
+            if ask == 2:
+                for k in range(11):
+                    x = x0 + 18 + k * 19
+                    c.create_polygon(x + 7, y0, x + 15, y0, x + 8, y0 + 9, x, y0 + 9, fill=BLACK, outline="",
+                                     tags="ruett")
+            pt, lines = self._loud_lines(act["label"], W - 10 - x0 - s,
+                                         (16, 15, 14, 13, 12, 11, 10) if ask == 1 else (13, 12, 11, 10))
+            for k, text in enumerate(lines):
+                y = y0 + (30 if ask == 1 else 37) + (k - (len(lines) - 1) / 2.0) * max(22, 1.65 * pt)
+                c.create_text(mid, y, text=text, fill=BLACK, font=(F_NAME, pt), tags="ruett")
+            # three presses, the ones already made are filled
+            for k in range(3):
+                x = mid - 66 + k * 42
+                c.create_polygon(*_parallelogram(x, y1 - 14, x + 36, y1 - 5), outline=BLACK, width=2,
+                                 fill=BLACK if k < ask else col, tags="ruett")
+
+        def _loud_lines(self, text, room, sizes):
+            """(size, up to two lines) in capitals; breaks after a question mark if there is one."""
+            text = text.upper()
+            cut = text.find("? ") + 1
+            if cut:
+                splits = [[text[:cut], text[cut + 1:]]]
+            else:
+                words = text.split()
+                splits = [[text]] + [[" ".join(words[:k]), " ".join(words[k:])] for k in range(1, len(words))]
+            for pt in sizes:
+                for lines in splits:
+                    if all(_width_impact(t, pt) <= room for t in lines):
+                        return pt, lines
+            pt = sizes[-1]
+            return pt, [self._fit(t, room, lambda s: _width_impact(s, pt)) for t in splits[-1]]
+
+        def _chart(self, entries):
+            """World map with the route; returns the points in list order."""
+            c = self.cv
+            self.images["karte"] = self.tk.PhotoImage(data=_ppm(_world_map(MG, 0)), format="PPM")
+            c.create_image(MX, MY, anchor="nw", image=self.images["karte"], tags="ruett")
+            c.create_rectangle(MX, MY, MX + MG - 1, MY + MG - 1, outline=GREY, tags="ruett")
+            self.map_box = (MX, MY, MX + MG, MY + MG)
+            for k in (0, 5, 10, 15, 20, 25):
+                c.create_text(MX + (k + 0.5) * MC, MY + MG + 11, text=chr(65 + k), fill=GREY_LIGHT,
+                              font=(F_COORD, 8), tags="ruett")
+                c.create_text(MX - 6, MY + (k + 0.5) * MC, anchor="e", text=str(k + 1), fill=GREY_LIGHT,
+                              font=(F_COORD, 8), tags="ruett")
+            spots = []
+            for i, e in enumerate(entries):
+                z = _cell(e["grid"])
+                if z and 0 <= z[0] < 26 and 0 <= z[1] < 26:
+                    spots.append((MX + (z[0] + 0.5) * MC, MY + (z[1] + 0.5) * MC, i))
+            pts = [(x, y) for x, y, _ in spots]
+            if not pts:
+                return pts
+            last = len(pts) - 1
+
+            def tone(i):
+                return _blend(YELLOW, SURFACE, 0.45 * i / float(max(1, last)))
+            # the start is a burst, as if the route had hit there
+            sx, sy = pts[0]
+            burst = []
+            for k in range(20):
+                a = k * math.pi / 10
+                r = 16 if k % 2 == 0 else 9
+                burst += [sx + r * math.cos(a), sy + r * math.sin(a)]
+            c.create_polygon(*burst, fill=YELLOW, outline="", tags="ruett")
+            # bright and thick at the start, dim towards the end
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                c.create_line(p[0], p[1], q[0], q[1], fill=tone(i), width=4 if i * 3 < last else 3, tags="ruett")
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < 34:
+                    continue
+                ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+                ax, ay = p[0] + ux * (d * 0.5 + 6), p[1] + uy * (d * 0.5 + 6)
+                c.create_polygon(ax, ay, ax - 13 * ux - 7 * uy, ay - 13 * uy + 7 * ux, ax - 13 * ux + 7 * uy,
+                                 ay - 13 * uy - 7 * ux, fill=tone(i), outline="", tags="ruett")
+            ends = [i in (0, last) for i in range(len(pts))]
+            labels = [str(i + 1) for _, _, i in spots]
+            fonts = [14 if e else 11 for e in ends]
+            sizes = [(_width_impact(t, f) + 4, 21 if f == 14 else 17) for t, f in zip(labels, fonts)]
+            radii = [14 if i == 0 else 8 if e else 5.5 for i, e in enumerate(ends)]
+            where = _place_numbers(pts, sizes, radii, self.map_box)
+            for (px, py), (x, y), r, (w, hh) in zip(pts, where, radii, sizes):
+                if math.hypot(x - px, y - py) > r + max(w, hh) / 2.0 + 6:
+                    c.create_line(px, py, x, y, fill=GREY_LIGHT, tags="ruett")
+            for (x, y), (w, hh) in zip(where, sizes):
+                c.create_rectangle(x - w / 2.0, y - hh / 2.0, x + w / 2.0, y + hh / 2.0, outline="", fill=SURFACE,
+                                   tags="ruett")
+            for i, (x, y) in enumerate(pts):
+                if i == 0:
+                    c.create_oval(x - 5, y - 5, x + 5, y + 5, outline="", fill=BLACK, tags="ruett")
+                elif i == last:                         # the end is a hollow block
+                    c.create_polygon(*_parallelogram(x - 9, y - 7, x + 6, y + 7), fill=BLACK, outline=WHITE, width=3,
+                                     tags="ruett")
+                else:
+                    c.create_oval(x - 5, y - 5, x + 5, y + 5, outline=BLACK, fill=tone(i), tags="ruett")
+            for (x, y), t, f in zip(where, labels, fonts):
+                c.create_text(x, y, text=t, fill=WHITE, font=(F_NAME, f), tags="ruett")
+            return pts
+
+        def _logbook(self, entries, empty):
+            """Two even columns of up to five islands on slanted plates; the places still free are outlined."""
+            c = self.cv
+            n = len(entries)
+            if not n:
+                head, sub = empty
+                pt, text = self._loud(head, W - 60, (40, 36, 32, 28, 24, 20))
+                c.create_polygon(*_parallelogram(-30, LY + 48, W + 30, LY + 122), fill=SURFACE, outline="",
+                                 tags="ruett")
+                c.create_text(W / 2.0, LY + 85, text=text, fill=YELLOW, font=(F_NAME, pt), tags="ruett")
+                c.create_text(W / 2.0, LY + 148, text=sub, fill=WHITE, font=(F_COORD, 11, "bold"), width=W - 40,
+                              justify="center", tags="ruett")
+                return
+            rows = (n + 1) // 2
+            s = LOG_H * SLANT
+            slots = [(k // rows, k % rows, k) for k in range(2 * rows)]
+            slots += [(col, row, None) for row in range(rows, LOG_ROWS) for col in (0, 1)]
+            for col, row, k in slots:
+                x, y0 = 16 + col * 278, LY + row * LOG_ROW
+                e = entries[k] if k is not None and k < n else None
+                box = _parallelogram(x, y0, x + 270 - s, y0 + LOG_H)
+                if e is None:
+                    c.create_polygon(*box, fill=BLACK, outline=TRACK, width=1, tags="ruett")
+                    continue
+                first, end = k == 0, k == n - 1
+                c.create_polygon(*box, fill=SURFACE, outline="", tags="ruett")
+                num = YELLOW
+                if first:
+                    c.create_polygon(*_parallelogram(x, y0, x + 33, y0 + LOG_H), fill=YELLOW, outline="", tags="ruett")
+                    num = BLACK
+                elif end:
+                    c.create_polygon(*_parallelogram(x + 1, y0 + 1, x + 33, y0 + LOG_H - 1), fill=BLACK, outline=WHITE,
+                                     width=2, tags="ruett")
+                    num = WHITE
+                c.create_text(x + 21, y0 + LOG_H / 2.0, text=str(k + 1), fill=num, font=(F_NAME, 18), tags="ruett")
+                sure = e.get("sure", True)
+                grid = e["grid"] + ("" if sure else "?")
+                pt, text = self._loud(e["name"], 216, (13, 12, 11))
+                c.create_text(x + 49, y0 + 12, anchor="w", text=text, fill=WHITE, font=(F_NAME, pt), tags="ruett")
+                c.create_text(x + 46, y0 + 31, anchor="w", text=grid, fill=YELLOW if sure else SIGNAL_RED,
+                              font=(F_COORD, 11, "bold"), tags="ruett")
+                gw = _estimate_width(grid, 11)
+                region = self._fit(e["region"], 164 - gw, lambda t: _estimate_width(t, 9) * LOWER)
+                c.create_text(x + 46 + gw + 8, y0 + 31, anchor="w", text=region, fill=GREY_LIGHT, font=(F_COORD, 9),
+                              tags="ruett")
+                c.create_text(x + 258, y0 + 31, anchor="e", text=e["time"], fill=GREY_LIGHT, font=(F_MONO, 9),
+                              tags="ruett")
+
+        def show_history(self, entries, seconds=None, menu=None):
+            entries = list(entries)[:sma.HISTORY_MAX]
+            hist = (menu or {}).get("history") or {
+                "count": len(entries), "max": sma.HISTORY_MAX, "sort": None, "sort_label": "", "length": None,
+                "actions": [], "empty": ("", "")}
+            key = (hist["sort"], tuple(e["grid"] for e in entries))
+            ask = max([a["confirm"] for a in hist["actions"]] or [0])
+            opened = not self.visible
+            # moving between the two actions redraws the page without the entrance
+            entering = opened or self.view != "history" or key != self.route_key
+            asked = ask and ask != self.asked
+            self._reset(W, HIST_PAGE_H)
+            self.view = "history"
+            self.route_key = key
+            self.asked = ask
+            c = self.cv
+            pt, title = self._loud(tr("hist_title"), W - 32, (22, 20, 18))
+            c.create_text(16, 25, anchor="w", text=title, fill=WHITE, font=(F_NAME, pt), tags="ruett")
+            pts = self._chart(entries)
+            self._instruments(hist)
+            self._logbook(entries, hist["empty"])
+            if menu:
+                self._foot(menu, HIST_PAGE_H)
+            if ask:                                 # the whole window is framed while a question is open
+                self._border_frame(WHITE if ask == 1 else SIGNAL_RED, W, HIST_PAGE_H)
+            frame = None
+            if entering:
+                frame = self._landing(YELLOW, HIST_PAGE_H, pts, 400)
+            elif asked:
+                frame = self._landing(WHITE if ask == 1 else SIGNAL_RED, HIST_PAGE_H, (), 0)
+            self._open_page(seconds, frame, opened)
 
     # ------------------------------------------------------------------------
     class Splash:

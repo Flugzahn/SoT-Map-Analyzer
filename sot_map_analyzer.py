@@ -8,7 +8,6 @@ features (SIFT) with all 76 island maps and shows name, coordinate and position
 on the world map as an overlay on the monitor to the left.
 
   F9         Analyze the map
-  Shift+F9   Quit the analyzer
 
 While it runs, its icon sits in the notification area of the taskbar.
 
@@ -23,6 +22,7 @@ import json
 import base64
 import csv
 import hashlib
+import math
 import time
 import queue
 import threading
@@ -40,13 +40,12 @@ import numpy as np
 # Settings
 # ----------------------------------------------------------------------------
 HOTKEY_SCAN = "f9"
-HOTKEY_QUIT = "shift+f9"
 HOTKEY_LAST = "ctrl+f9"   # switch between the last result and the menu (no screenshot, no new scan)
-HOTKEY_TOGGLE = "f10"     # show/hide the overlay with the recent scans
+HOTKEY_TOGGLE = "f10"     # show/hide the menu
 HOTKEY_SCREEN = "shift+f10"   # move the overlay to the next screen (remembered)
 HOTKEY_LOOK = "ctrl+f10"  # open the look picker; while it is open: next look (remembered)
 HOTKEY_PICK = ["ctrl+f%d" % n for n in range(1, 9)]   # while the look picker is open: look 1..8 at once
-HISTORY_SIZE = 5          # number of recent scans kept for this session
+HOTKEY_NAV = {"up": "shift+up", "down": "shift+down", "left": "shift+left", "right": "shift+right"}   # while the menu, the history page or the look picker is open
 SHOW_INTRO = True         # intro on startup
 MONITOR = 0              # game monitor: 0 = automatic (window "Sea of Thieves", else primary monitor), 1/2/3 = fixed
 OVERLAY_ON = "left"      # result position: "left"/"right" of the game monitor, or "game" = on it
@@ -61,7 +60,7 @@ UPDATE_REPO = "Flugzahn/SoT-Map-Analyzer"   # repo with the releases, e.g. "Flug
 UPDATE_HOST = "https://github.com"   # or another server with a compatible release API (/api/v1, https://...)
 
 APP_NAME = "SoT-Map-Analyzer"
-APP_VERSION = "3.3.7"   # increase with every release, the tag is then v3.0.1 etc.
+APP_VERSION = "3.4.1"   # increase with every release, the tag is then v3.0.1 etc.
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else (sys.argv[0] or __file__)))
 RES_DIR = getattr(sys, "_MEIPASS", BASE)               # bundled files (the _internal folder next to the EXE)
@@ -74,6 +73,7 @@ DEBUG_DIR = os.path.join(DATA_DIR, "debug")
 LOG_FILE = os.path.join(DATA_DIR, "log.txt")
 LANG_FILE = os.path.join(RES_DIR, "lang.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
 
 # ----------------------------------------------------------------------------
 # Languages: English lives here as the fallback, all others in lang.json.
@@ -88,15 +88,15 @@ EN = {
     "second": "SECOND BEST ISLAND",
     "n_features": "{n} features",
     "frames": "CAPTURES",
-    "footer": "F9 new scan   F10 menu   Shift+F9 quit",
+    "footer": "F9 new scan   F10 menu",
     "world_map": "WORLD MAP",
     "subtitle": "SEA OF THIEVES  //  MAP SCANNER",
     "loading": "LOADING ISLAND DATA",
-    "hotkeys_splash": "F9 = SCAN MAP   F10 = MENU   SHIFT+F9 = QUIT",
+    "hotkeys_splash": "F9 = SCAN MAP   F10 = MENU",
     "islands_ready": "{n} ISLANDS READY",
     "no_island_data": "NO ISLAND DATA FOUND",
     "ready": "READY",
-    "hotkeys_msg": "F9 = scan map   F10 = menu   Shift+F9 = quit",
+    "hotkeys_msg": "F9 = scan map   F10 = menu",
     "update_installing": "UPDATE {v} IS BEING INSTALLED",
     "update_restart": "The analyzer will restart in a moment.",
     "error": "ERROR",
@@ -105,27 +105,24 @@ EN = {
     "no_maps_sub": "Island data missing - download failed.",
     "no_map_found": "NO MAP DETECTED",
     "no_map_sub": "Hold up the map and press F9 again.\nScanned: monitor {w}x{h} at {x}/{y}",
-    "msg_running_install": "The Map Analyzer is already running in the background (F9 = scan map).\n\nTo update, quit it with Shift+F9 first and start the new EXE again.",
-    "msg_running": "The Map Analyzer is already running in the background.\n\nF9 = scan map\nShift+F9 = quit",
+    "msg_running_install": "The Map Analyzer is already running in the background (F9 = scan map).\n\nTo update, quit it first (right-click its icon next to the clock, then Quit) and start the new EXE again.",
+    "msg_running": "The Map Analyzer is already running in the background.\n\nF9 = scan map\nF10 = menu",
     "msg_install_failed": "Installation failed:\n{e}",
     "load_failed": "Loading failed",
     "msg_crashed": "The Map Analyzer has crashed.\nDetails are in:\n{log}",
-    "screen_title": "OVERLAY SCREEN",
+    "screen_title": "DISPLAY SCREEN",
     "screen_auto": "Automatic: next to the game",
     "screen_n": "Screen {n} of {total}",
     "screen_game": "On the game screen",
     "screen_hint": "Shift+F10 = next screen",
     "no_scan_yet": "NO SCAN YET",
     "no_scan_sub": "Hold up a map and press F9.",
-    "history": "RECENT SCANS",
-    "history_sub": "LAST {n} ISLANDS",
-    "history_footer": "F10 close   Shift+F10 screen   F9 new scan",
     "tray_ready": "ready",
     "tray_loading": "loading",
     "menu_history": "Show or hide the menu\tF10",
-    "menu_screen": "Move overlay to next screen\tShift+F10",
+    "menu_screen": "Change display screen\tShift+F10",
     "menu_notify": "Notifications",
-    "menu_quit": "Quit\tShift+F9",
+    "menu_quit": "Quit",
     "notify_ready": "Running in the background. Press F9 to scan a map, F10 for the menu.",
     "notify_quit": "The Map Analyzer has been closed.",
     "notify_updated": "Updated to {v} and running in the background.",
@@ -138,11 +135,11 @@ EN = {
     "uninstall_busy": "An update is being installed. Please try again in a moment.",
     "uninstall_source": "Nothing to uninstall: the tool is running from source.",
     "menu_last": "Show last result\tCtrl+F9",
-    "menu_look": "Look",
+    "menu_look": "Skin",
     "menu_sounds": "Sounds",
-    "look_title": "LOOK",
-    "look_hint": "Ctrl+F10 = choose a look",
-    "picker_title": "CHOOSE LOOK",
+    "look_title": "SKIN",
+    "look_hint": "Ctrl+F10 = choose a skin",
+    "picker_title": "CHOOSE SKIN",
     "picker_hint": "Click or {keys} = choose   F10 = close",
     "picker_next": "{combo} = next",
     "picker_active": "ACTIVE",
@@ -157,14 +154,43 @@ EN = {
     "status_off": "off",
     "status_on": "on",
     "status_sound": "Sound",
-    "status_screen": "Screen",
-    "status_look": "Look",
-    "key_quit": "quit",
-    "key_look": "look",
-    "key_screen": "screen",
+    "status_screen": "Display screen",
+    "status_look": "Skin",
     "key_close": "close",
     "key_last": "last result",
     "key_scan": "scan",
+    "menu_title": "MENU",
+    "item_history": "Show history",
+    "item_skin": "Skin",
+    "item_screen": "Change display screen",
+    "item_move": "Move overlay",
+    "move_title": "MOVE OVERLAY",
+    "move_go": "Move",
+    "move_save": "Save position",
+    "move_cancel": "Cancel",
+    "move_reset": "Reset position",
+    "move_default": "default",
+    "move_custom": "custom",
+    "move_on": "moving",
+    "nav_move": "move",
+    "nav_done": "done",
+    "item_sounds": "Sounds",
+    "nav_select": "select",
+    "nav_open": "open",
+    "nav_back": "back",
+    "hist_title": "HISTORY",
+    "hist_count": "{n} OF {max} ISLANDS",
+    "hist_length": "{d} SQUARES",
+    "hist_empty": "NO ISLANDS YET",
+    "hist_empty_sub": "Scan a map with F9 to add its island.",
+    "hist_sort": "Sort",
+    "sort_old": "oldest first",
+    "sort_new": "newest first",
+    "sort_route": "fastest route",
+    "hist_clear": "Clear history",
+    "hist_clear_ask": "Clear {n} islands? Press again",
+    "hist_clear_ask2": "Really clear? Press once more",
+    "note_full": "HISTORY FULL ({n})  ·  NOT ADDED",
 }
 STRINGS = dict(EN)
 
@@ -530,14 +556,22 @@ def download_refs(log=log):
 BG, PANEL, LINE = "#061014", "#0b1c22", "#12343d"
 CYAN, DIM, AMBER, RED, WHITE = "#2ff3e0", "#3d8f8a", "#ffb347", "#ff5c5c", "#e8fffb"
 OW, OH = 560, 372
-MENU_H = 70                  # F10 menu: room for the key bar and the status line below the recent scans
-STRIP_H = 80             # extra height for the recent scans strip below a result
+MENU_PAGE_H = 341            # menu page (also "Move overlay"), the same for any number of rows
+HIST_W, HIST_H = OW, 624     # history page, the same for any number of islands
 CELL = 9
 
 
 def _short(text, n):
     """Cuts text to n characters, marking the cut with a dot."""
     return text if len(text) <= n else text[:n - 1].rstrip() + "."
+
+
+def _sized(text, px, sizes):
+    """(size, text) for Consolas in px pixels: the largest size that fits, shortened if none does."""
+    for pt in sizes:
+        if len(text) * 0.875 * pt <= px:                  # at most 7 px per character at 8 pt
+            return pt, text
+    return sizes[-1], _short(text, max(1, int(px / (0.875 * sizes[-1]))))
 
 
 def _ell(k):
@@ -667,7 +701,7 @@ class Overlay:
         self.tk = tk
         self.h = OH
         self.spot = (mon, "r")
-        self.view = None          # "result", "history" or "message"
+        self.view = None          # "result", "menu", "history" or "message"
         self.root = tk.Tk()
         r = self.root
         r.overrideredirect(True)
@@ -742,18 +776,20 @@ class Overlay:
                             width=OW - 60, justify="center")
         self._show(seconds)
 
-    def show_result(self, res, sure, ms, thumb, frames, seconds=OVERLAY_SECONDS, history=None):
-        """history: recent scans, newest (= this result) first. From two entries on they
-        appear as a strip below the result."""
+    def show_result(self, res, sure, ms, thumb, frames, seconds=OVERLAY_SECONDS, history=None, note=None):
+        """history: not drawn, main() passes none. note: one short line in the header."""
         c = self.cv
         inl, name = res[0]
         second = res[1] if len(res) > 1 else (0, "-")
         color = CYAN if sure else AMBER
         grid, region = INFO.get(name, ("?", "?"))
-        strip = bool(history) and len(history) > 1
-        h = OH + STRIP_H if strip else OH
         self.view = "result"
-        self._frame("%d ms" % ms, color, h)
+        self._frame("%d ms" % ms, color)
+        if note:
+            pt, text = _sized(note, 310, (9, 8))
+            half = len(text) * 0.4375 * pt + 8
+            c.create_rectangle(308 - half, 8, 308 + half, 27, outline="", fill=AMBER)
+            c.create_text(308, 18, text=text, fill=BG, font=("Consolas", pt, "bold"))
 
         c.create_text(16, 52, anchor="w", text=tr("sure") if sure else tr("unsure"),
                       fill=color, font=("Consolas", 9, "bold"))
@@ -783,21 +819,13 @@ class Overlay:
         c.create_text(160, 242, anchor="nw", text=tr("n_features", n=second[0]), fill=DIM, font=("Consolas", 8))
         c.create_text(160, 268, anchor="nw", text=tr("frames"), fill=DIM, font=("Consolas", 8))
         c.create_text(160, 286, anchor="nw", text=str(frames), fill=WHITE, font=("Consolas", 9))
-        c.create_text(16, h - 16, anchor="w", text=tr("footer"), fill=DIM, font=("Consolas", 8))
-        if strip:
-            self._strip(history)
+        c.create_text(16, OH - 16, anchor="w", text=tr("footer"), fill=DIM, font=("Consolas", 8))
 
         # world map A-Z x 1-26
         gx, gy = 306, 62
         G = CELL * 26
         c.create_text(gx, 46, anchor="w", text=tr("world_map"), fill=DIM, font=("Consolas", 8))
-        c.create_rectangle(gx, gy, gx + G, gy + G, outline=LINE, fill=PANEL)
-        for k in range(1, 26):
-            c.create_line(gx + k * CELL, gy, gx + k * CELL, gy + G, fill="#0f2a31")
-            c.create_line(gx, gy + k * CELL, gx + G, gy + k * CELL, fill="#0f2a31")
-        for k in (0, 5, 10, 15, 20, 25):
-            c.create_text(gx + k * CELL + CELL // 2, gy + G + 9, text=chr(65 + k), fill=DIM, font=("Consolas", 7))
-            c.create_text(gx - 9, gy + k * CELL + CELL // 2, text=str(k + 1), fill=DIM, font=("Consolas", 7))
+        self._map_grid(gx, gy, CELL)
         try:
             col = ord(grid.split("-")[0]) - 65
             row = int(grid.split("-")[1]) - 1
@@ -814,101 +842,265 @@ class Overlay:
             pass
         self._show(seconds)
 
-    def _strip(self, history):
-        # recent scans as tiles below the result, the current one highlighted
+    def _map_grid(self, gx, gy, cell):
         c = self.cv
-        c.create_text(16, OH - 38, anchor="w", text=tr("history"), fill=DIM, font=("Consolas", 8))
-        w = (OW - 32 - 4 * 6) / 5.0
-        y0, y1 = OH - 26, OH + 40
-        for i, e in enumerate(history[:5]):
-            x = 16 + i * (w + 6)
-            col = (CYAN if e["sure"] else AMBER) if i == 0 else (DIM if e["sure"] else AMBER)
-            c.create_rectangle(x, y0, x + w, y1, outline=CYAN if i == 0 else LINE, fill=PANEL)
-            c.create_text(x + 8, y0 + 16, anchor="w", text=e["grid"] + ("" if e["sure"] else " ?"),
-                          fill=col, font=("Consolas", 13, "bold"))
-            c.create_text(x + w - 8, y0 + 16, anchor="e", text=e["time"], fill=DIM, font=("Consolas", 7))
-            c.create_text(x + 8, y0 + 38, anchor="w", text=_short(e["name"], 15), fill=WHITE, font=("Consolas", 8))
-            c.create_text(x + 8, y0 + 54, anchor="w", text=_short(e["region"], 16), fill=DIM, font=("Consolas", 7))
-
-    def show_history(self, history, seconds=None, menu=None):
-        """F10 view: the recent scans as a list and as a route on the world map.
-        menu = {"keys": [(key, label)] * 6, "status": [(label, value)] * 3, "version": str}: the window
-        grows at the bottom by MENU_H for the key bar and the status line; history may then be empty."""
-        c = self.cv
-        self.view = "history"
-        self._frame(tr("history"), CYAN, OH + MENU_H if menu else OH)
-        if history:
-            c.create_text(16, 52, anchor="w", text=tr("history_sub", n=len(history[:5])), fill=CYAN,
-                          font=("Consolas", 9, "bold"))
-        else:
-            c.create_text(16, 120, anchor="w", text=tr("no_scan_yet"), fill=AMBER, font=("Consolas", 14, "bold"))
-            c.create_text(16, 148, anchor="nw", text=tr("no_scan_sub"), fill=WHITE, font=("Consolas", 9),
-                          width=260)
-        for i, e in enumerate(history[:5]):
-            y = 70 + i * 52
-            col = CYAN if e["sure"] else AMBER
-            c.create_rectangle(16, y, 276, y + 44, outline=CYAN if i == 0 else LINE, fill=PANEL if i == 0 else BG)
-            c.create_oval(24, y + 12, 44, y + 32, outline=col, width=2)
-            c.create_text(34, y + 22, text=str(i + 1), fill=col, font=("Consolas", 8, "bold"))
-            label = ("" if e["sure"] else "? ") + e["name"]
-            c.create_text(54, y + 15, anchor="w", text=_short(label, 21), fill=WHITE, font=("Consolas", 10, "bold"))
-            c.create_text(54, y + 32, anchor="w", text=e["region"], fill=DIM, font=("Consolas", 8))
-            c.create_text(268, y + 15, anchor="e", text=e["grid"], fill=col, font=("Consolas", 13, "bold"))
-            c.create_text(268, y + 33, anchor="e", text=e["time"], fill=DIM, font=("Consolas", 7))
-        gx, gy = 306, 62
-        G = CELL * 26
-        c.create_text(gx, 46, anchor="w", text=tr("world_map"), fill=DIM, font=("Consolas", 8))
+        G = cell * 26
         c.create_rectangle(gx, gy, gx + G, gy + G, outline=LINE, fill=PANEL)
         for k in range(1, 26):
-            c.create_line(gx + k * CELL, gy, gx + k * CELL, gy + G, fill="#0f2a31")
-            c.create_line(gx, gy + k * CELL, gx + G, gy + k * CELL, fill="#0f2a31")
+            c.create_line(gx + k * cell, gy, gx + k * cell, gy + G, fill="#0f2a31")
+            c.create_line(gx, gy + k * cell, gx + G, gy + k * cell, fill="#0f2a31")
         for k in (0, 5, 10, 15, 20, 25):
-            c.create_text(gx + k * CELL + CELL // 2, gy + G + 9, text=chr(65 + k), fill=DIM, font=("Consolas", 7))
-            c.create_text(gx - 9, gy + k * CELL + CELL // 2, text=str(k + 1), fill=DIM, font=("Consolas", 7))
-        pts = []
-        for i, e in enumerate(history[:5]):
-            try:
-                col_ = ord(e["grid"].split("-")[0]) - 65
-                row = int(e["grid"].split("-")[1]) - 1
-            except Exception:
-                continue
-            pts.append((gx + col_ * CELL + CELL / 2.0, gy + row * CELL + CELL / 2.0, i, e["sure"]))
-        for (x1, y1, _, _), (x2, y2, _, _) in zip(pts, pts[1:]):
-            c.create_line(x1, y1, x2, y2, fill=DIM, dash=(2, 3))
-        for x, y, i, sure in reversed(pts):
-            col = CYAN if sure else AMBER
-            if i == 0:
-                c.create_oval(x - 9, y - 9, x + 9, y + 9, outline=col, width=2)
-            c.create_oval(x - 6, y - 6, x + 6, y + 6, outline=col, width=1, fill=col if i == 0 else PANEL)
-            c.create_text(x, y, text=str(i + 1), fill=BG if i == 0 else col, font=("Consolas", 6, "bold"))
-        if menu:
-            self._menu(menu)
-        else:
-            c.create_text(16, OH - 16, anchor="w", text=tr("history_footer"), fill=DIM, font=("Consolas", 8))
+            c.create_text(gx + k * cell + cell // 2, gy + G + 9, text=chr(65 + k), fill=DIM, font=("Consolas", 7))
+            c.create_text(gx - 9, gy + k * cell + cell // 2, text=str(k + 1), fill=DIM, font=("Consolas", 7))
+
+    def show_menu(self, menu, seconds=None):
+        """A menu page: title, items (three to six), keys and version, all from the dictionary menu_info() builds."""
+        c = self.cv
+        self.view = "menu"
+        self._frame(_short(menu["title"], 24), CYAN, MENU_PAGE_H)
+        x = 138
+        c.create_text(x, 18, anchor="w", text=menu["version"], fill=DIM, font=("Consolas", 8))
+        x += 7 * len(menu["version"]) + 14
+        for label, value in menu["status"][3:4]:                  # look, screen and sound are menu items
+            label = _short(label.upper(), 12)
+            c.create_text(x, 18, anchor="w", text=label, fill=DIM, font=("Consolas", 8))
+            c.create_text(x + 7 * len(label) + 6, 18, anchor="w", text=value, fill=CYAN,
+                          font=("Consolas", 8, "bold"))
+        items = menu["items"]
+        pitch = min(54, 215 // max(1, len(items)))
+        for i, it in enumerate(items):
+            self._row(44 + i * pitch, pitch - 5, it, menu)
+        self._key_line(menu["keys"], 279)
+        c.create_line(12, MENU_PAGE_H - 40, OW - 12, MENU_PAGE_H - 40, fill=LINE)
+        self._key_line(menu["nav"], MENU_PAGE_H - 20)
         self._show(seconds)
 
-    def _menu(self, menu):
-        """Key bar (two rows of three keys) and status line below the recent scans."""
+    def _row(self, y, h, it, menu):
+        """One item of a menu page: label, its direct key, and the value on the right."""
         c = self.cv
-        y = OH - 32
-        c.create_line(12, y, OW - 12, y, fill=LINE)
-        col = (OW - 32) // 3
-        for i, (key, label) in enumerate(menu["keys"]):
-            x, ky = 16 + (i % 3) * col, y + 20 + (i // 3) * 22
-            c.create_text(x, ky, anchor="w", text=key, fill=CYAN, font=("Consolas", 8, "bold"))
-            room = (col - 12) // 7 - len(key) - 1                 # Consolas 8 pt: at most 7 px per character
-            c.create_text(x + 7 * len(key) + 6, ky, anchor="w", text=_short(label, max(4, room)), fill=WHITE,
-                          font=("Consolas", 8))
-        y2 = OH + MENU_H - 38
-        c.create_line(12, y2, OW - 12, y2, fill=LINE)
+        on = it["selected"]
+        mid = y + h // 2
+        self._plate(16, y, OW - 16, y + h, on)
+        room = 350 if it["value"] is not None else 480
+        if it["key"]:
+            w = 8 * len(it["key"]) + 12
+            c.create_rectangle(398 - w, mid - 10, 398, mid + 10, outline=BG if on else LINE, fill=CYAN if on else BG)
+            c.create_text(398 - w / 2.0, mid, text=it["key"], fill=BG if on else DIM, font=("Consolas", 9))
+            room = 350 - w
+        elif it["id"] == "history" and menu.get("history"):       # one mark per place
+            room = 250
+            count, top = menu["history"]["count"], max(1, menu["history"]["max"])
+            for k in range(top):
+                x = 300 + k * 100 // top
+                full = k < count
+                c.create_rectangle(x, mid - 5, x + 100 // top - 4, mid + 5, outline=BG if on else CYAN if full else LINE,
+                                   fill=(BG if on else CYAN) if full else "")
+        pt, label = _sized(it["label"], room, (11, 10, 9))
+        c.create_text(42, mid, anchor="w", text=label, fill=BG if on else WHITE, font=("Consolas", pt, "bold"))
+        if it["value"] is not None:
+            pt, value = _sized(it["value"], 128, (11, 10, 9))
+            c.create_text(OW - 28, mid, anchor="e", text=value, fill=BG if on else CYAN, font=("Consolas", pt, "bold"))
+
+    def _plate(self, x0, y0, x1, y1, on):
+        """Background of something to choose; the chosen one is filled and marked with ">"."""
+        self.cv.create_rectangle(x0, y0, x1, y1, outline=CYAN if on else LINE, fill=CYAN if on else PANEL)
+        if on:
+            self.cv.create_text(x0 + 9, (y0 + y1) // 2, anchor="w", text=">", fill=BG, font=("Consolas", 11, "bold"))
+
+    def _key_line(self, pairs, y):
+        """Keys with their labels on one line, spread over the width."""
+        c = self.cv
+        chars = sum(len(key) + len(label) for key, label in pairs)
+        pt, step = next((p for p in ((9, 8), (8, 7)) if chars * p[1] + 34 * len(pairs) <= OW - 32), (8, 7))
+        gap = (OW - 32 - chars * step - 18 * len(pairs)) // max(1, len(pairs) - 1)
+        cut = max(0, -(gap - 8) * (len(pairs) - 1)) // (step * max(1, len(pairs))) + 1 if gap < 8 else 0
         x = 16
-        for label, value in menu["status"]:
-            t = "%s %s" % (label.upper(), value)
-            c.create_text(x, y2 + 18, anchor="w", text=label.upper(), fill=DIM, font=("Consolas", 8))
-            c.create_text(x + 7 * len(label) + 6, y2 + 18, anchor="w", text=value, fill=CYAN,
-                          font=("Consolas", 8, "bold"))
-            x += 7 * len(t) + 22
-        c.create_text(OW - 16, y2 + 18, anchor="e", text=menu["version"], fill=DIM, font=("Consolas", 8))
+        for key, label in pairs:
+            w = step * len(key) + 10
+            label = _short(label, max(4, len(label) - cut)) if cut else label
+            c.create_rectangle(x, y - 9, x + w, y + 9, outline=LINE, fill=PANEL)
+            c.create_text(x + w / 2.0, y, text=key, fill=CYAN, font=("Consolas", pt, "bold"))
+            c.create_text(x + w + 6, y, anchor="w", text=label, fill=WHITE, font=("Consolas", pt))
+            x += w + 8 + step * len(label) + max(8, gap)
+
+    def show_history(self, entries, seconds=None, menu=None):
+        """History page: the islands in the order given as a route on the world map and as a list below it.
+        menu: the dictionary of menu_info(); without its "history" only the map and the list are drawn."""
+        c = self.cv
+        self.view = "history"
+        info = (menu or {}).get("history")
+        entries = list(entries)[:HISTORY_MAX]
+        ask = max([it.get("confirm") or 0 for it in info["actions"]] or [0]) if info else 0
+        self._frame(tr("hist_title"), (CYAN, AMBER, RED)[ask], HIST_H)
+        self._route(entries, 32, 46, 11)
+        if info:
+            self._side(info, 334, OW - 16)
+        if entries:
+            self._list(entries, 358)
+        else:
+            c.create_rectangle(16, 358, OW - 16, 573, outline=LINE, dash=(2, 3))
+            if info:
+                pt, text = _sized(info["empty"][0], OW - 64, (18, 16, 14))
+                c.create_text(OW // 2, 446, text=text, fill=CYAN, font=("Consolas", pt, "bold"))
+                c.create_text(OW // 2, 482, text=info["empty"][1], fill=WHITE, font=("Consolas", 10),
+                              width=OW - 64, justify="center")
+        if menu:
+            c.create_line(12, HIST_H - 40, OW - 12, HIST_H - 40, fill=LINE)
+            self._key_line(menu["nav"], HIST_H - 20)
+        self._show(seconds)
+
+    def _route(self, entries, gx, gy, cell):
+        """World map with the islands as numbered squares, joined in list order. The first one is filled and has the
+        cross lines of a result, the last one has a white frame."""
+        c = self.cv
+        G = cell * 26
+        self._map_grid(gx, gy, cell)
+        pts = []
+        for i, e in enumerate(entries):
+            sq = grid_cell(e["grid"])
+            if sq:
+                pts.append((gx + sq[0] * cell + cell // 2, gy + sq[1] * cell + cell // 2, e.get("n", i + 1)))
+        if pts:
+            x, y, _ = pts[0]
+            c.create_line(x, gy, x, gy + G, fill=LINE, dash=(2, 3))
+            c.create_line(gx, y, gx + G, y, fill=LINE, dash=(2, 3))
+        for (x0, y0, _), (x1, y1, _) in zip(pts, pts[1:]):
+            c.create_line(x0, y0, x1, y1, fill=CYAN, dash=(4, 3))
+            d = max(1.0, ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5)
+            if d >= 30:                                           # arrow head in the middle of the leg
+                ux, uy = (x1 - x0) / d, (y1 - y0) / d
+                mx, my = (x0 + x1) / 2.0 + 4 * ux, (y0 + y1) / 2.0 + 4 * uy
+                c.create_polygon(mx, my, mx - 9 * ux - 4 * uy, my - 9 * uy + 4 * ux,
+                                 mx - 9 * ux + 4 * uy, my - 9 * uy - 4 * ux, fill=CYAN, outline="")
+        plates = self._plates([(x, y, 22 if n > 9 else 15) for x, y, n in pts], gx, gy, G)
+        for (x, y, _), (px, py, _) in zip(pts, plates):
+            c.create_line(x, y, px, py, fill=DIM)
+        for i, (x, y, _) in reversed(list(enumerate(pts))):        # the start on top
+            end = i in (0, len(pts) - 1)
+            c.create_rectangle(x - 5, y - 5, x + 6, y + 6, outline=WHITE if end else CYAN,
+                               fill=CYAN if i == 0 else PANEL if end else DIM)
+        for i, ((_, _, n), (px, py, w)) in enumerate(zip(pts, plates)):
+            first = i == 0
+            c.create_rectangle(px - w // 2, py - 8, px + w // 2, py + 8, outline=WHITE if i == len(pts) - 1 else CYAN,
+                               fill=CYAN if first else BG)
+            c.create_text(px, py, text=str(n), fill=BG if first else WHITE, font=("Consolas", 9, "bold"))
+
+    @staticmethod
+    def _plates(spots, gx, gy, G):
+        """Centres of the number plates (x, y, width): next to their square, on the map, on no square and no other plate,
+        and off the route where there is room."""
+        taken = [(x - 6, y - 6, x + 7, y + 7) for x, y, _ in spots]
+        heads = [((p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0) for p, q in zip(spots, spots[1:])]
+        legs = [(p[0] + (q[0] - p[0]) * t / 12.0, p[1] + (q[1] - p[1]) * t / 12.0)
+                for p, q in zip(spots, spots[1:]) for t in range(13)]
+        out = []
+        for x, y, w in spots:
+            best = None
+            for far in range(0, 80, 8):
+                for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+                    px, py = x + dx * (w // 2 + 9 + far), y + dy * (17 + far)
+                    box = (px - w // 2 - 1, py - 9, px + w // 2 + 1, py + 9)
+                    if box[0] < gx or box[1] < gy or box[2] > gx + G or box[3] > gy + G:
+                        continue
+                    if any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in taken):
+                        continue
+                    cost = far + 6 * sum(1 for lx, ly in legs if box[0] < lx < box[2] and box[1] < ly < box[3])
+                    cost += 20 * sum(1 for hx, hy in heads if box[0] - 7 < hx < box[2] + 7 and box[1] - 7 < hy < box[3] + 7)
+                    if best is None or cost < best[0]:
+                        best = (cost, px, py, box)
+            _, px, py, box = best or (0, x, y, (x, y, x, y))
+            out.append((px, py, w))
+            taken.append(box)
+        return out
+
+    def _side(self, info, x0, x1):
+        """Beside the map: how full the history is, the length of the route, and the two actions."""
+        c = self.cv
+        pt, text = _sized(tr("hist_count", n=info["count"], max=info["max"]), x1 - x0, (11, 10, 9))
+        c.create_text(x0, 56, anchor="w", text=text, fill=WHITE, font=("Consolas", pt, "bold"))
+        step = (x1 - x0 + 2.0) / max(1, info["max"])
+        for k in range(info["max"]):
+            full = k < info["count"]
+            c.create_rectangle(x0 + k * step, 72, x0 + (k + 1) * step - 3, 82, outline=CYAN if full else LINE,
+                               fill=CYAN if full else PANEL)
+        if info["length"] is not None:
+            pt, text = _sized(tr("hist_length", d=int(round(info["length"]))), x1 - x0, (13, 12, 11, 10))
+            c.create_text(x0, 104, anchor="w", text=text, fill=CYAN, font=("Consolas", pt, "bold"))
+        for it in info["actions"]:
+            if it["id"] == "sort":
+                self._sort_box(it, info, x0, x1)
+            else:
+                self._clear_box(it, x0, x1)
+
+    def _sort_box(self, it, info, x0, x1):
+        c = self.cv
+        on = it["selected"]
+        c.create_rectangle(x0, 126, x1, 246, outline=CYAN if on else LINE, fill=BG)
+        self._plate(x0, 126, x1, 154, on)
+        pt, text = _sized(it["label"], x1 - x0 - 36, (11, 10, 9))
+        c.create_text(x0 + 26, 140, anchor="w", text=text, fill=BG if on else WHITE, font=("Consolas", pt, "bold"))
+        pt, text = _sized(it["value"] or info["sort_label"], x1 - x0 - 16, (12, 11, 10, 9, 8))
+        c.create_text(x0 + 10, 178, anchor="w", text=text, fill=CYAN, font=("Consolas", pt, "bold"))
+        for k, sort in enumerate(("old", "new", "route")):
+            x = x0 + 9 + k * 66
+            on = sort == info["sort"]
+            col = BG if on else DIM
+            c.create_rectangle(x, 204, x + 60, 238, outline=CYAN if on else LINE, fill=CYAN if on else PANEL)
+            if sort == "route":                                   # squares joined by a line
+                pts = ((x + 12, 227), (x + 24, 215), (x + 36, 226), (x + 48, 214))
+                for p, q in zip(pts, pts[1:]):
+                    c.create_line(p[0], p[1], q[0], q[1], fill=col)
+                for px, py in pts:
+                    c.create_rectangle(px - 3, py - 3, px + 4, py + 4, outline="", fill=col)
+            else:                                                 # rising or falling steps
+                for b in range(4):
+                    tall = 4 + 4 * (b if sort == "old" else 3 - b)
+                    c.create_rectangle(x + 14 + b * 9, 230 - tall, x + 20 + b * 9, 230, outline="", fill=col)
+
+    def _clear_box(self, it, x0, x1):
+        """A quiet button; the first question is amber, the second one red with a frame inside."""
+        c = self.cv
+        ask = it.get("confirm") or 0
+        label = it["label"]
+        if not ask:
+            on = it["selected"]
+            self._plate(x0, 260, x1, 332, on)
+            c.create_text(x0 + 26, 296, anchor="w", text=label, fill=BG if on else WHITE, font=("Consolas", 11, "bold"),
+                          width=x1 - x0 - 34)
+            return
+        color = AMBER if ask == 1 else RED
+        c.create_rectangle(x0, 260, x1, 332, outline=color, fill=color)
+        if ask == 2:
+            c.create_rectangle(x0 + 3, 263, x1 - 3, 329, outline=WHITE, width=2)
+        cut = label.find("? ") + 1                                # break after the question if both halves fit
+        if cut and max(cut, len(label) - cut - 1) * 8 <= x1 - x0 - 16:
+            label = label[:cut] + "\n" + label[cut + 1:]
+        c.create_text((x0 + x1) // 2, 288, text=label, fill=BG, font=("Consolas", 9, "bold"), width=x1 - x0 - 16,
+                      justify="center")
+        for k in range(3):                                        # three presses, those made are filled
+            x = (x0 + x1) // 2 - 57 + k * 40
+            c.create_rectangle(x, 314, x + 34, 321, outline=BG, fill=BG if k < ask else color)
+
+    def _list(self, entries, top):
+        """Two columns of five places: name, below it square, region and time."""
+        c = self.cv
+        rows = (len(entries) + 1) // 2
+        for k in range(10):
+            x, y = 16 + 268 * (k // 5), top + 43 * (k % 5)
+            c.create_rectangle(x, y, x + 260, y + 39, outline="#0f2a31", dash=(2, 3))
+        for i, e in enumerate(entries):
+            x, y = 16 + 268 * (i // rows), top + 43 * (i % rows)
+            first, last = i == 0, i == len(entries) - 1
+            c.create_rectangle(x, y, x + 260, y + 39, outline=LINE, fill=PANEL)
+            c.create_rectangle(x, y, x + 26, y + 39, outline=WHITE if last and not first else CYAN if first else LINE,
+                               fill=CYAN if first else BG)
+            c.create_text(x + 13, y + 20, text=str(e.get("n", i + 1)), fill=BG if first else WHITE if last else CYAN,
+                          font=("Consolas", 10, "bold"))
+            pt, text = _sized(e["name"], 226, (10, 9))
+            c.create_text(x + 33, y + 11, anchor="w", text=text, fill=WHITE, font=("Consolas", pt, "bold"))
+            c.create_text(x + 33, y + 29, anchor="w", text=e["grid"], fill=CYAN, font=("Consolas", 9, "bold"))
+            c.create_text(x + 80, y + 29, anchor="w", text=_short(e["region"], 18), fill=DIM, font=("Consolas", 8))
+            c.create_text(x + 254, y + 29, anchor="e", text=e["time"], fill=DIM, font=("Consolas", 8))
 
     def _pulse(self, x, y, t):
         r = 8 + (t % 10)
@@ -984,6 +1176,71 @@ def pick_overlay_monitor(mons, game, screen="auto"):
 
 
 # ----------------------------------------------------------------------------
+# Overlay position
+# ----------------------------------------------------------------------------
+# A position says which edges of the window are anchored ("ax": "l"/"r", "ay": "t"/"b") and how far
+# they are from the same edges of the work area ("dx", "dy"), so that a wider look or a taller page
+# grows away from the anchored edges.
+POSITION_MAX = 100000     # larger distances in the settings are not believed
+MOVE_STEPS = ((0, 4), (1, 8), (9, 16), (21, 32))     # (from this repeat of the held key on, pixels per step)
+SCREEN_KEYS = frozenset(str(n) for n in range(1, 100))
+
+
+def overlay_xy(area, w, h, pos):
+    """Top left corner of a w x h window at this position, kept inside the area."""
+    x = area["left"] + (pos["dx"] if pos["ax"] == "l" else area["width"] - w - pos["dx"])
+    y = area["top"] + (pos["dy"] if pos["ay"] == "t" else area["height"] - h - pos["dy"])
+    return kept_inside(area, (x, y, w, h))[:2]
+
+
+def kept_inside(area, rect):
+    """rect (x, y, w, h) moved into the area."""
+    x, y, w, h = rect
+    return (max(area["left"], min(x, area["left"] + area["width"] - w)),
+            max(area["top"], min(y, area["top"] + area["height"] - h)), w, h)
+
+
+def move_step(repeats):
+    """Pixels one step moves the overlay; repeats: how often the held key has repeated so far."""
+    return [px for start, px in MOVE_STEPS if repeats >= start][-1]
+
+
+def moved(area, rect, key, px):
+    """rect (x, y, w, h) px further in the direction of the arrow key, kept inside the area."""
+    dx, dy = {"left": (-px, 0), "right": (px, 0), "up": (0, -px), "down": (0, px)}[key]
+    return kept_inside(area, (rect[0] + dx, rect[1] + dy) + tuple(rect[2:]))
+
+
+def position_of(area, rect):
+    """The position of a window (x, y, w, h), anchored at the edges its center is closer to."""
+    x, y, w, h = rect
+    left, top = x - area["left"], y - area["top"]
+    right, bottom = area["width"] - w - left, area["height"] - h - top
+    ax, ay = "r" if left > right else "l", "b" if top > bottom else "t"
+    return {"ax": ax, "ay": ay, "dx": max(0, right if ax == "r" else left), "dy": max(0, bottom if ay == "b" else top)}
+
+
+def clean_positions(value):
+    """The usable part of "positions" in the settings: {"<screen number>": position}."""
+    found = {}
+    for key, pos in value.items() if isinstance(value, dict) else ():
+        if not (isinstance(key, str) and key in SCREEN_KEYS and isinstance(pos, dict)):
+            continue
+        if pos.get("ax") not in ("l", "r") or pos.get("ay") not in ("t", "b"):
+            continue
+        dist = [pos.get("dx"), pos.get("dy")]
+        if all(isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= POSITION_MAX for d in dist):
+            found[key] = {"ax": pos["ax"], "ay": pos["ay"], "dx": dist[0], "dy": dist[1]}
+    return found
+
+
+def screen_number(mons, mon):
+    """Number of the screen counted from the left (from 1, as Shift+F10 counts), None if it is not there."""
+    ordered = screens_left_to_right(mons)
+    return ordered.index(mon) + 1 if mon in ordered else None
+
+
+# ----------------------------------------------------------------------------
 # Hotkeys
 # ----------------------------------------------------------------------------
 class HotkeyWatcher:
@@ -1018,11 +1275,13 @@ class HotkeyWatcher:
         # and differ only by name, so releasing one must not drop the other
         self.held = {}
         self.seen = {}                    # modifier -> time of its last event (down or up)
+        self.repeat = None                # action whose held key the last event repeated, None for any other event
 
     def feed(self, down, scan_code, name=None, t=None):
         """One key event (t: when it happened). Returns the action of the hotkey this press
         completes, or None."""
         t = self.now() if t is None else t
+        self.repeat = None
         ident = (scan_code, name)
         for mod, codes in self.mods.items():
             if scan_code in codes:
@@ -1034,6 +1293,8 @@ class HotkeyWatcher:
         self.held[ident] = t
         key = self.keys.get(scan_code)
         if key is None or (last is not None and t - last < self.STALE):
+            if key is not None:
+                self.repeat = self._repeated(key, t)
             return None                   # not one of ours, or auto-repeat of a held key
         mods = set()
         for mod, codes in self.mods.items():
@@ -1050,6 +1311,21 @@ class HotkeyWatcher:
             if tracked:
                 mods.add(mod)
         return self.bindings.get((frozenset(mods), key))
+
+    def _repeated(self, key, t):
+        """The action of a held key that repeats. Only reads: held and seen stay as the presses left them."""
+        ask = self.modifier_down or (lambda mod: None)
+        tracked = {mod: any(sc in codes for sc, _ in self.held) for mod, codes in self.mods.items()}
+        system = {mod: ask(mod) for mod in self.mods}
+        state = {mod: tracked[mod] if system[mod] is None else bool(system[mod]) for mod in self.mods}
+        mods = frozenset(mod for mod in self.mods
+                         if (state if t - self.seen.get(mod, -1e9) > self.TRUST else tracked)[mod])
+        action = self.bindings.get((mods, key))
+        if action is None:
+            # Windows may send Shift up and down around each repeat of an arrow key (Num Lock): the
+            # event just seen then says "up" and the system decides, for all modifiers
+            action = self.bindings.get((frozenset(mod for mod in self.mods if state[mod]), key))
+        return action
 
 
 def key_scan_codes(keyboard):
@@ -1281,13 +1557,18 @@ def look_window_class(tk, app):
             self._jobs = set()
             self.placed = None            # (x, y, w, h) last set with geometry()
             self.on_geometry = None       # called with it (the look picker docks to the overlay)
+            self.remap = None             # (x, y, w, h) a look asks for -> where the window goes (saved position)
 
         def geometry(self, *a):
+            rect = parse_geometry(a[0], self.placed) if a and a[0] else None
+            if rect is not None and self.remap:
+                try:
+                    rect = tuple(self.remap(*rect))
+                    a = ("%dx%d+%d+%d" % (rect[2], rect[3], rect[0], rect[1]),)
+                except Exception:
+                    log(traceback.format_exc())
             result = tk.Toplevel.geometry(self, *a)
-            if a and a[0]:
-                rect = parse_geometry(a[0], self.placed)
-                if rect is None:
-                    return result
+            if rect is not None:
                 self.placed = rect
                 if self.on_geometry:
                     try:
@@ -1351,6 +1632,9 @@ class _ThisModule(object):
             raise AttributeError(name)
 
 
+PAGES = ("show_menu", "show_history")     # the views the arrow keys work on
+
+
 class Looks:
     """What main() talks to instead of a bare Overlay: the overlay of the active look.
     It switches looks without a restart. If a look fails while it is built or used, the
@@ -1370,10 +1654,13 @@ class Looks:
         self.ov = None
         self.key = skins.FALLBACK
         self.spot = (mon, "r")
+        self.pos = None               # saved position on that screen, None: the corner the look chooses
+        self.area = work_area(mon)    # what positions refer to
         self.last = None              # last show_* call that can be shown again: (name, args, kwargs)
         self.intro = None             # running Splash and its end callback
         self.on_fallback = None       # called with the fallback's key after a look failed (look picker mark)
         self.on_geometry = None       # called with (x, y, w, h) when the overlay window moves or changes size
+        self.on_drag = None           # called with ("press"/"move"/"release", x, y) of the mouse on the page "move"
         if key not in skins.KEYS:
             log("Unknown look %r, using %s" % (key, skins.title(skins.FALLBACK)))
             key = skins.FALLBACK
@@ -1397,8 +1684,38 @@ class Looks:
         return getattr(getattr(self.ov, "root", None), "placed", None)
 
     def _geometry(self, rect):
-        if self.on_geometry:
+        if self.on_geometry and rect:
             self.on_geometry(rect)
+
+    def _report(self, window):
+        # only the active look's window moves the look picker
+        if hasattr(window.root, "on_geometry"):
+            window.root.on_geometry = lambda rect: self._geometry(rect) if self.ov is window else None
+            window.root.remap = self._remap
+
+    def _remap(self, x, y, w, h):
+        # the one place where a saved position moves the window of a look
+        return (overlay_xy(self.area, w, h, self.pos) if self.pos else (x, y)) + (w, h)
+
+    def _clicks(self):
+        """Only the page "Move overlay" takes clicks (to be dragged, still without ever activating). After
+        every other view and after hiding they go through, whatever the look itself sets."""
+        name, a, kw = self.last or (None, (), {})
+        menu = (a[0] if a else kw.get("menu")) if name == "show_menu" else None
+        drag = self.visible and self.view == "menu" and bool(menu) and menu.get("page") == "move"
+        window, win = self.ov, getattr(self.ov, "root", None)
+        if win is None:
+            return
+        if drag and not getattr(win, "drag_bound", False):
+            win.drag_bound = True
+            for phase, event in (("press", "<ButtonPress-1>"), ("move", "<B1-Motion>"),
+                                 ("release", "<ButtonRelease-1>")):
+                win.bind(event, lambda e, phase=phase: self._drag(window, phase, e))
+        no_focus(win, click_through=not drag)
+
+    def _drag(self, window, phase, e):
+        if self.on_drag and window is self.ov:
+            self.on_drag(phase, e.x_root, e.y_root)
 
     # --- building and replacing ------------------------------------------------
     def _load(self, key):
@@ -1413,8 +1730,7 @@ class Looks:
         try:
             Ov = self._load(key)[0]
             ov = Ov(self.look_tk, self.spot[0])
-            if hasattr(ov.root, "on_geometry"):
-                ov.root.on_geometry = self._geometry
+            self._report(ov)
             ov.place(*self.spot)
         except Exception:
             if key == self.skins.FALLBACK:
@@ -1424,6 +1740,7 @@ class Looks:
             self.failed.add(key)
             return self._build(self.skins.FALLBACK)
         self.ov, self.key = ov, key
+        self._geometry(self.rect())              # placed before it was the window that shows
         self._attach_sound()
         log("Look: %s" % key)
         return key
@@ -1495,13 +1812,14 @@ class Looks:
         self.gate.silent = True
         try:
             self._call(name, *a, **kw)
+            self._clicks()
             self.last = last                     # still the same view (see passing() in main)
         finally:
             self.gate.silent = False
 
     # --- the overlay interface ---------------------------------------------------
     def _call(self, name, *a, **kw):
-        if name in ("show_message", "show_result", "show_history"):
+        if name in ("show_message", "show_result") + PAGES:
             self.last = (name, a, kw)
         try:
             return getattr(self.ov, name)(*a, **kw)
@@ -1511,24 +1829,32 @@ class Looks:
                 raise
             return getattr(self.ov, name)(*a, **kw)
 
-    def place(self, mon, side="r"):
-        self.spot = (mon, side)
+    def place(self, mon, side="r", pos=None):
+        """pos: saved position on this screen; it wins over the corner the look chooses."""
+        self.spot, self.pos, self.area = (mon, side), pos, work_area(mon)
         return self._call("place", mon, side)
 
     def hide(self):
-        return self._call("hide")
+        return self._shown(self._call("hide"))
+
+    def _shown(self, result):
+        self._clicks()
+        return result
 
     def show_scanning(self):
-        return self._call("show_scanning")
+        return self._shown(self._call("show_scanning"))
 
     def show_message(self, *a, **kw):
-        return self._call("show_message", *a, **kw)
+        return self._shown(self._call("show_message", *a, **kw))
 
     def show_result(self, *a, **kw):
-        return self._call("show_result", *a, **kw)
+        return self._shown(self._call("show_result", *a, **kw))
+
+    def show_menu(self, *a, **kw):
+        return self._shown(self._call("show_menu", *a, **kw))
 
     def show_history(self, *a, **kw):
-        return self._call("show_history", *a, **kw)
+        return self._shown(self._call("show_history", *a, **kw))
 
     def dispose(self):
         self.gate.silent = True
@@ -1627,8 +1953,8 @@ class Looks:
 # Look picker (Ctrl+F10)
 # ----------------------------------------------------------------------------
 PICKER_SECONDS = 8            # closes this long after the last input (open, choice, click)
-PICKER_OVERLAY_W = 600        # widest overlay of all looks (Mono)
-PICKER_OVERLAY_H = 522        # tallest overlay of all looks (Deep Sea menu)
+PICKER_OVERLAY_W = 600        # widest overlay of all looks (Spyglass, Cipher, Mono)
+PICKER_OVERLAY_H = 656        # tallest overlay of all looks (Sea Chart history page)
 OVERLAY_MARGIN = 24           # every look puts its overlay this far from the top and the screen edge
 
 
@@ -1694,6 +2020,7 @@ class LookPicker:
         self.spot = None
         self.work = None
         self.overlay = None           # (x, y, w, h) of the overlay window it docks to
+        self.pos = None               # saved position of the overlay, None: in the corner
         self.attach = None            # where it sits: "l"/"r" beside the overlay, "b" below, "squeeze"
         self.box = None               # (x, y, w, h) on the screen
         self.tiles = {}               # key -> (x0, y0, x1, y1) of its tile
@@ -1787,28 +2114,33 @@ class LookPicker:
         return (a["left"] + self.EDGE <= x and x + w <= a["left"] + a["width"] - self.EDGE
                 and a["top"] <= y and y + h <= a["top"] + a["height"])
 
-    def place(self, mon, side="r", work=None, overlay=None):
+    def place(self, mon, side="r", work=None, overlay=None, pos=None):
         """Docks to the overlay rect (x, y, w, h) on the overlay's screen: the grid beside it, top edges
         level, on the side towards the middle of the screen. The form is chosen for the widest and
         tallest overlay of all looks, so switching looks never changes it: it only follows the inner
-        edge. Too narrow for the grid beside it: 2 x 4 beside it, then the grid below it. Too small
-        for any of these: the same for the actual overlay (its form may then change on a look switch);
-        still too small: inside the work area at the far corner, and then it covers the overlay."""
+        edge. Too narrow for the grid beside it: 2 x 4 beside it, then the grid below it, then both
+        forms beside it on the other side (an overlay that was moved). Too small for any of these: the
+        same for the actual overlay (its form may then change on a look switch); still too small: inside
+        the work area at the far corner, and then it covers the overlay. pos: the overlay's saved position."""
         same_screen = self.spot is not None and self.spot[0] == mon
         self.spot = (mon, side)
         a = self.work = work or (self.work if same_screen and self.work else work_area(mon))
         rect = overlay or self.overlay or self.default_overlay(mon, side)
-        self.overlay = rect
+        self.overlay, self.pos = rect, pos
         ox, oy, ow, oh = rect
         outer = ox + ow if side == "r" else ox
         widest = (outer - PICKER_OVERLAY_W if side == "r" else outer, oy, PICKER_OVERLAY_W, PICKER_OVERLAY_H)
-        beside = "l" if side == "r" else "r"
+        if pos:
+            widest = overlay_xy(a, PICKER_OVERLAY_W, PICKER_OVERLAY_H, pos) + widest[2:]
+        beside, away = ("l", "r") if side == "r" else ("r", "l")
         n = len(self.looks)
         grid, tall = min(4, n), min(2, n)
-        forms = ((grid, beside), (tall, beside), (grid, "b"))
+        forms = ((grid, beside), (tall, beside), (grid, "b"), (grid, away), (tall, away))
+
+        def fits(form, r):
+            return self._fits(self._box(form[0], form[1], r, side, a), a)
         # first for the widest overlay (the form then survives every look switch), then for the actual one
-        fitting = [f for f in forms if self._fits(self._box(f[0], f[1], widest, side, a), a)] or \
-                  [f for f in forms if self._fits(self._box(f[0], f[1], rect, side, a), a)]
+        fitting = [f for f in forms if fits(f, widest) and fits(f, rect)] or [f for f in forms if fits(f, rect)]
         if fitting:
             cols, attach = fitting[0]
             box = self._box(cols, attach, rect, side, a)
@@ -1835,10 +2167,11 @@ class LookPicker:
             self._draw_link()
             self._show_bridge()
 
-    def follow(self, overlay):
-        """The overlay window moved or changed its size (look switch, other view, other screen)."""
-        if self.spot is not None and overlay != self.overlay:
-            self.place(self.spot[0], self.spot[1], self.work, overlay)
+    def follow(self, overlay, work=None, pos=None):
+        """The overlay window moved or changed its size (look switch, other view, other screen), or the
+        work area it was placed in changed."""
+        if self.spot is not None and (overlay, work or self.work, pos) != (self.overlay, self.work, self.pos):
+            self.place(self.spot[0], self.spot[1], work or self.work, overlay, pos)
 
     def _set(self, box):
         x, y, w, h = box
@@ -1946,7 +2279,7 @@ class LookPicker:
         self._link(acc, pv)
         head, foot = self._bands(self.cols)
         tx, rx = 16, w - 16
-        c.create_text(tx, 20, anchor="w", text=t.get("title", "LOOK"), fill=acc,
+        c.create_text(tx, 20, anchor="w", text=t.get("title", "SKIN"), fill=acc,
                       font=self._font(pv["name_font"], 11), tags="frame")
         if head == self.HEAD:
             c.create_text(rx, 20, anchor="e", text=t.get("next", ""), fill=pv.get("muted", DIM), font=("Consolas", 8))
@@ -2050,9 +2383,9 @@ class LookPicker:
                            outline=acc if on else frame["line"], width=2 if on else 1)
 
     # --- showing ---------------------------------------------------------------
-    def show(self, mon, side, active, work=None, overlay=None):
+    def show(self, mon, side, active, work=None, overlay=None, pos=None):
         self.active = active
-        self.place(mon, side, work, overlay)
+        self.place(mon, side, work, overlay, pos)
         self._draw()
         self._show_bridge()                       # the bridges stand at once, the grid opens out of them
         self.root.deiconify()
@@ -3162,18 +3495,263 @@ def run_uninstall(silent=False, from_running=False):
 
 
 # ----------------------------------------------------------------------------
-# Recent scans
+# History
 # ----------------------------------------------------------------------------
-def add_to_history(history, entry, size=None):
-    """Puts entry first. Scanning the same island again replaces its newest entry
-    instead of filling the list with duplicates. Returns the new list."""
-    size = size or HISTORY_SIZE
-    if history and history[0]["name"] == entry["name"]:
-        history = history[1:]
-    return ([entry] + list(history))[:size]
+# The islands of the history: collecting, saving and showing them in the chosen order. No state:
+# the list belongs to main().
+HISTORY_MAX = 10          # islands the history holds; few enough for an exact shortest route
+HISTORY_BYTES = 256 * 1024   # a larger history file is not read
+SORTS = ("old", "new", "route")
+MENU_ITEMS = ("history", "skin", "screen", "move", "sounds")
+MOVE_ACTIONS = ("go", "save", "cancel", "reset")
+HISTORY_ACTIONS = ("sort", "clear")
+CLEAR_SECONDS = 5         # the question before clearing is withdrawn after this long
 
 
-def history_entry(res, sure, ms, thumb, frames, when=None):
+def grid_cell(grid):
+    """"G-10" -> (6, 9), counted from 0. None for anything that is not a square of the map."""
+    if not isinstance(grid, str) or len(grid) < 3 or grid[1] != "-" or not "A" <= grid[0] <= "Z":
+        return None
+    for row in range(26):
+        if grid[2:] == str(row + 1):
+            return ord(grid[0]) - ord("A"), row
+    return None
+
+
+def path_length(points, order):
+    """Length of the straight lines from point to point along order."""
+    return sum((math.hypot(points[a][0] - points[b][0], points[a][1] - points[b][1])
+                for a, b in zip(order, order[1:])), 0.0)
+
+
+def solve_route(points):
+    """Shortest open path through all points, as a list of their indices. The same points always
+    give the same route. Time and memory double with every point: for up to HISTORY_MAX points."""
+    n = len(points)
+    if n <= 2:
+        return list(range(n))
+    return exact_route([[math.hypot(a[0] - b[0], a[1] - b[1]) for b in points] for a in points])
+
+
+def exact_route(dist):
+    """Dynamic programming over subsets: best[mask][j] is the shortest path that visits
+    exactly the points in mask and ends in j."""
+    n, inf = len(dist), float("inf")
+    best = [[inf] * n for _ in range(1 << n)]
+    came = [[-1] * n for _ in range(1 << n)]
+    for j in range(n):
+        best[1 << j][j] = 0.0
+    for mask in range(1, 1 << n):
+        for j in range(n):
+            here = best[mask][j]
+            if here == inf:
+                continue
+            for k in range(n):
+                if mask >> k & 1:
+                    continue
+                to, d = mask | 1 << k, here + dist[j][k]
+                if d < best[to][k]:
+                    best[to][k], came[to][k] = d, j
+    mask = (1 << n) - 1
+    j = min(range(n), key=best[mask].__getitem__)
+    order = []
+    while j >= 0:
+        order.append(j)
+        mask, j = mask ^ 1 << j, came[mask][j]
+    return order[::-1]
+
+
+def history_view(places, sort):
+    """(entries, length) of the history page. places are the islands in the order they were
+    added, entries the same islands in the order shown; length is the length of the line
+    through them in squares, None below two islands with a square."""
+    cells = [grid_cell(INFO.get(p["name"], ("?", "?"))[0]) for p in places]
+    order = list(range(len(places)))
+    if sort == "new":
+        order.reverse()
+    elif sort == "route":
+        # by name first: the route must not depend on the order of the scans
+        known = sorted((i for i in order if cells[i]), key=lambda i: places[i]["name"])
+        rest = [i for i in order if not cells[i]]
+        order = [known[k] for k in solve_route([cells[i] for i in known])]
+
+        def age(i):
+            return places[i]["added"], i
+
+        if order and age(order[-1]) < age(order[0]):
+            order.reverse()                      # the island scanned earlier is number 1
+        order += rest
+    entries = []
+    for n, i in enumerate(order, 1):
+        name = places[i]["name"]
+        grid, region = INFO.get(name, ("?", "?"))
+        entries.append({"name": name, "grid": grid, "region": region, "sure": True, "n": n,
+                        "time": time.strftime("%H:%M", time.localtime(places[i]["added"]))})
+    line = [i for i in order if cells[i]]
+    return entries, path_length(cells, line) if len(line) > 1 else None
+
+
+def known_place(name):
+    """True if the history can hold this place."""
+    return name in INFO
+
+
+def history_add(places, name, when, source="map"):
+    """Adds an island at the end of places, the only way into the history. Returns "added",
+    "known" (already in the list, nothing changes), "full" or "unknown"."""
+    if not known_place(name):
+        return "unknown"
+    if any(p["name"] == name for p in places):
+        return "known"
+    if len(places) >= HISTORY_MAX:
+        return "full"
+    places.append({"name": name, "added": when, "source": source})
+    return "added"
+
+
+def history_clear(places):
+    """Removes all islands. Returns how many there were."""
+    n = len(places)
+    del places[:]
+    return n
+
+
+def next_sort(sort):
+    """The sort order after `sort`, in turn; anything unknown gives the first."""
+    return SORTS[(SORTS.index(sort) + 1) % len(SORTS)] if sort in SORTS else SORTS[0]
+
+
+def new_nav():
+    """Where the menu starts: first item of the menu page."""
+    return {"page": "menu", "item": 0, "action": 0, "confirm": 0, "move": 0, "grab": False}
+
+
+def nav_cancel(nav):
+    """Withdraws the question before clearing and ends the grabbing of the overlay."""
+    nav["confirm"] = 0
+    nav["grab"] = False
+
+
+def nav_done(nav):
+    """F10 while the overlay is grabbed: lets go of it, "Save position" is chosen. True if it was grabbed."""
+    if not nav["grab"]:
+        return False
+    nav.update(grab=False, move=MOVE_ACTIONS.index("save"))
+    return True
+
+
+def nav_step(nav, key, count):
+    """One press of an arrow key ("up", "down", "left", "right") on the open page. Changes nav and
+    returns what to do: "select", "back", "close", "ask", "sort", "clear", "grab", "move_save", "move_cancel",
+    "move_reset", ("step", key) while the overlay is grabbed, a menu item or None.
+    count: islands in the history."""
+    step = {"up": -1, "down": 1}.get(key)
+    if nav["page"] == "history":
+        if step:
+            nav["action"] = (nav["action"] + step) % len(HISTORY_ACTIONS)
+            nav_cancel(nav)
+            return "select"
+        if key == "left":
+            if nav["confirm"]:
+                nav_cancel(nav)
+                return "select"
+            nav["page"], nav["item"] = "menu", 0
+            return "back"
+        if HISTORY_ACTIONS[nav["action"]] == "sort":
+            return "sort"
+        if not count:
+            return None
+        if nav["confirm"] < 2:
+            nav["confirm"] += 1
+            return "ask"
+        nav_cancel(nav)
+        return "clear"
+    if nav["page"] == "move":
+        if nav["grab"]:
+            return "step", key
+        if step:
+            nav["move"] = (nav["move"] + step) % len(MOVE_ACTIONS)
+            return "select"
+        action = "cancel" if key == "left" else MOVE_ACTIONS[nav["move"]]
+        if action == "go":
+            nav["grab"] = True
+            return "grab"
+        nav["page"], nav["item"] = "menu", MENU_ITEMS.index("move")
+        return "move_" + action
+    if step:
+        nav["item"] = (nav["item"] + step) % len(MENU_ITEMS)
+        return "select"
+    if key == "left":
+        return "close"
+    item = MENU_ITEMS[nav["item"]]
+    if item == "history":
+        nav.update(page="history", action=0, confirm=0)
+    elif item == "move":
+        nav.update(page="move", move=0, grab=True)
+        return "grab"
+    return item
+
+
+def history_time(value):
+    """value if it is a time that can be shown, else 0."""
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        time.localtime(value)
+        return value
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
+def load_history(path=None):
+    """Reads history.json, never raises. Entries that cannot be used are left out; a file that
+    cannot be used at all is put aside as history.bad.json."""
+    path = path or HISTORY_FILE
+    try:
+        if os.path.getsize(path) > HISTORY_BYTES:
+            raise ValueError("too large")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("places"), list):
+            raise ValueError("unknown format")
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        log("History file not loaded: %s" % (e or type(e).__name__))
+        bad = os.path.splitext(path)[0] + ".bad.json"
+        try:
+            os.replace(path, bad)
+        except OSError as e2:
+            log("History file not put aside: %s" % e2)
+        return []
+    places, seen = [], set()
+    for p in data["places"]:
+        name = p.get("name") if isinstance(p, dict) else None
+        if not isinstance(name, str) or not known_place(name) or name in seen:
+            continue
+        seen.add(name)
+        source = p.get("source")
+        places.append({"name": name, "added": history_time(p.get("added")),
+                       "source": source if isinstance(source, str) else "map"})
+    if len(places) > HISTORY_MAX:
+        log("History: %d islands in the file, the oldest %d kept" % (len(places), HISTORY_MAX))
+    return places[:HISTORY_MAX]
+
+
+def save_history(places, path=None):
+    """Writes history.json atomically. Errors only go to the log."""
+    path = path or HISTORY_FILE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "places": places}, f)
+        os.replace(tmp, path)
+    except Exception as e:
+        log("History not saved: %s" % e)
+
+
+def scan_entry(res, sure, ms, thumb, frames, when=None):
     """Everything needed to show a scan again later."""
     name = res[0][1]
     grid, region = INFO.get(name, ("?", "?"))
@@ -3216,11 +3794,22 @@ def main():
     scans = queue.Queue()                     # one entry per F9, taken by the scan thread
     busy = threading.Lock()
     tl = threading.local()
-    state = {"engine": None, "history": [], "settings": load_settings()}
+    state = {"engine": None, "last": None, "hist": load_history(), "settings": load_settings(),
+             "nav": new_nav(), "ask": 0, "capturing": False, "held": [],
+             "pending": None, "step": None, "drag": None}
+    state["positions"] = clean_positions(state["settings"].get("positions"))
     updated = detect_update(state["settings"], FROZEN and os.path.exists(OLD_EXE))
     if state["settings"].get("version") != APP_VERSION:
         state["settings"]["version"] = APP_VERSION
         save_settings(state["settings"])
+
+    def refresh_history():
+        # the islands in the chosen order; only here, drawing a view again computes nothing
+        sort = state["settings"].get("history_sort")
+        state["hist_view"] = history_view(state["hist"], sort if sort in SORTS else "old")
+
+    log("History: %d loaded" % len(state["hist"]))
+    refresh_history()
 
     def game_center():
         try:
@@ -3269,17 +3858,44 @@ def main():
         volume = DEFAULT_VOLUME
     ov = Looks(tk, app, state["settings"].get("skin", skins.DEFAULT), gate, omon0, volume)
     # a look that fails later (showing a view again, an animation) falls back to Classic: mark it
-    ov.on_fallback = lambda key: state.get("picker") is not None and state["picker"].set_active(key)
+    def fell_back(key):
+        if state.get("picker") is not None:
+            state["picker"].set_active(key)
+        if move_abort("fallback"):
+            home = ov.spot
+
+            def settle():
+                # later: the call that failed first repeats itself in Classic, as it was
+                place_overlay(home)
+                if menu_open():
+                    show_page()
+            app.after(0, settle)
+    ov.on_fallback = fell_back
     # the look picker stays docked when the overlay moves or changes its size (look switch, other view)
     ov.on_geometry = lambda rect: (state.get("picker") is not None and state["picker"].visible
-                                   and state["picker"].follow(rect))
+                                   and state["picker"].follow(rect, ov.area, ov.pos))
     app.report_callback_exception = ov.on_tk_error
     try:
         # Tcl-level background errors would otherwise open a dialog; they only go to the log
         app.tk.createcommand("bgerror", lambda *a: log("Tk background error: %s" % " ".join(str(x) for x in a)))
     except Exception:
         pass
-    ov.place(omon0, oside0)
+
+    def place_overlay(target):
+        # the saved position of that screen, otherwise the corner; returns the side the look picker docks for
+        mon, side = target
+        nr = screen_number(tl.sct.monitors[1:], mon)
+        if nr is None and state["positions"]:
+            # the scan thread and this one can know different layouts after a change of the screens
+            mon, side = monitors(refresh=True)[1]
+            nr = screen_number(tl.sct.monitors[1:], mon)
+        pos = state["positions"].get(str(nr))
+        if pos:
+            side = pos["ax"]
+        ov.place(mon, side, pos=pos)
+        return side
+
+    place_overlay((omon0, oside0))
 
     def load():
         # runs in the background while the intro plays
@@ -3327,7 +3943,10 @@ def main():
         if state["engine"] is None or not busy.acquire(False):
             return
         back = view_below()
-        state["menu_open"] = bool(back) and back[0] == "show_history"
+        state["menu_open"] = bool(back) and back[0] in PAGES
+        move_abort("scan")
+        nav_cancel(state["nav"])
+        state["capturing"] = True                 # until the last screenshot is taken (see covers_game)
         state["passing"] = None                   # a hint on screen must not bring its view back now
         try:
             game, target = monitors()
@@ -3339,7 +3958,7 @@ def main():
                     ov.hide()
                 gate.play("scan")
             else:
-                ov.place(target[0], target[1])
+                place_overlay(target)
                 ov.show_scanning()
         except Exception:
             log(traceback.format_exc())
@@ -3363,6 +3982,7 @@ def main():
                 img = grab(game)
                 res = merge(res, engine.identify(img))
                 frames += 1
+            state["capturing"] = False
             sure = is_sure(res)
             ms = (time.perf_counter() - t0) * 1000
             events.put(("result", res, sure, ms, frames, target, game))
@@ -3380,28 +4000,52 @@ def main():
                 os.makedirs(DEBUG_DIR, exist_ok=True)
                 cv2.imencode(".png", img)[1].tofile(os.path.join(DEBUG_DIR, "screenshot.png"))
         except Exception as e:
+            state["capturing"] = False
             log(traceback.format_exc())
             events.put(("error", str(e)))
         finally:
+            state["capturing"] = False
             busy.release()
 
+    def covers_game(ev):
+        # True while a scan takes its screenshots and this event could bring the overlay into them
+        if not state["capturing"] or ev[0] not in ("toggle", "last", "screen", "look", "pick", "nav", "update", "error"):
+            return False
+        if ev[0] == "nav" and not picker_open():
+            return False                          # only moves on a page that is open anyway
+        if ev[0] == "look" and len(ev) == 1 and not picker_open():
+            return False                          # the look picker waits by itself
+        game, target = monitors()
+        return ev[0] == "screen" or target[0] == game
+
+    def next_event():
+        # an event held back during the screenshots comes before whatever the scan reports
+        if state["held"] and not state["capturing"]:
+            return state["held"].pop(0)
+        return events.get_nowait()
+
+    def menu_open():
+        return ov.visible and ov.view in ("menu", "history")
+
     def view_below():
-        # the view to come back to: the menu or result on screen, also below a passing message
+        # the view to come back to: the page or result on screen, also below a passing message
         if not ov.visible:
             return None
-        if ov.view in ("history", "result"):
+        if ov.view in ("menu", "history", "result"):
             return ov.last
         shown = state.get("passing")
         return shown[1] if shown and shown[0] is ov.last else None
 
     def bring_back(back):
-        if back[0] == "show_history":
-            show_menu()                           # rebuilt: the status line may have changed
+        if back[0] in PAGES:
+            show_page()                           # rebuilt: values may have changed
         else:
             ov.replay(back)
 
     def passing(back, seconds, *a, **kw):
         # a message for a few seconds; then the view `back` again, if there was one and nothing else came
+        move_abort("message")
+        nav_cancel(state["nav"])
         ov.show_message(*a, seconds=None if back else seconds, **kw)
         state["passing"] = shown = (ov.last, back)
         if back:
@@ -3412,32 +4056,48 @@ def main():
             app.after(int(seconds * 1000), again)
 
     def show_last():
-        # Ctrl+F9: switches between the last result and the menu, without a screenshot; never hides
+        # Ctrl+F9: switches between the last result and the page it took the place of (menu or history), without a screenshot; never hides
         back = view_below()
+        move_abort("last result")
         game, target = monitors(refresh=True)
-        ov.place(target[0], target[1])
-        if not state["history"]:
+        place_overlay(target)
+        if not state["last"]:
             passing(back, 2 if back else 3, tr("no_scan_yet"), tr("no_scan_sub"), AMBER)
             log("Overlay: no scan yet")
             return
         state["picker_menu"] = False              # chosen by key: it stays when the look picker closes
         if ov.visible and ov.view == "result":
-            show_menu()
-            log("Overlay: menu")
+            show_page()
+            log("Overlay: %s" % state["nav"]["page"])
             return
-        e = state["history"][0]
+        nav_cancel(state["nav"])
+        e = state["last"]
         gate.swap = {"sure": "open", "unsure": "open"}   # nothing new was recognized
         try:
-            ov.show_result(e["res"], e["sure"], e["ms"], e["thumb"], e["frames"], seconds=None, history=state["history"])
+            ov.show_result(e["res"], e["sure"], e["ms"], e["thumb"], e["frames"], seconds=None)
         finally:
             gate.swap = {}
         log("Overlay: last result")
 
+    def collect_island(name):
+        # a sure scan: the island goes into the history. Returns the note for the result or None
+        added = history_add(state["hist"], name, time.time())
+        if added == "added":
+            save_history(state["hist"])
+            refresh_history()
+            log("History: added %s (%d)" % (name, len(state["hist"])))
+        elif added == "full":
+            log("History: full, %s not added" % name)
+            return tr("note_full", n=HISTORY_MAX)
+        return None
+
     def switch_look(key=None):
-        # Ctrl+F10 with the picker open, Ctrl+F1..F8, a click in the picker or the tray menu:
+        # Ctrl+F10 or Shift+Up/Down with the picker open, Ctrl+F1..F8, a click in the picker or the tray menu:
         # next or chosen look, remembered in settings.json, at once
         chosen = key or skins.next_look(state["settings"].get("skin", skins.DEFAULT))
         back = view_below()
+        move_abort("skin")
+        nav_cancel(state["nav"])
         state["settings"]["skin"] = chosen
         save_settings(state["settings"])
         active = ov.switch(chosen)
@@ -3469,8 +4129,9 @@ def main():
         if state.pop("picker_menu", False):
             # the menu was only opened for the picker to dock to (a scan may have put a result there)
             back = view_below()
-            if ov.visible and ov.view in ("history", "message") and not (back and back[0] == "show_result"):
+            if ov.visible and ov.view in ("menu", "history", "message") and not (back and back[0] == "show_result"):
                 ov.hide()
+                state["nav"] = new_nav()
                 log("Overlay: hidden (look picker)")
 
     def open_picker():
@@ -3494,13 +4155,17 @@ def main():
             app.after(100, open_picker)
             return
         state["picker_waits"] = False
+        aborted = move_abort("look picker")
+        side = place_overlay(target)
+        if aborted and menu_open():
+            show_page()
         if not ov.visible:
             # something to dock to, and the looks are seen on real content at once
-            ov.place(target[0], target[1])
-            show_menu()
+            state["nav"] = new_nav()
+            show_page()
             state["picker_menu"] = True
             log("Overlay: menu (look picker)")
-        picker.show(target[0], target[1], ov.key, overlay=ov.rect())
+        picker.show(target[0], side, ov.key, work=ov.area, overlay=ov.rect(), pos=ov.pos)
         state["picker_open"] = True
         log("Look picker: open")
 
@@ -3509,12 +4174,102 @@ def main():
         if picker is not None and picker.visible:
             picker.hide()
             picker_closed(why)
+            if state["nav"]["confirm"]:
+                nav_cancel(state["nav"])          # the key that closed the picker also answers the question below it
+                if menu_open():
+                    show_page()
 
     def picker_open():
         return state.get("picker") is not None and state["picker"].visible
 
+    def navigate_picker(key):
+        # an arrow key while the look picker is open; the page below it does not move
+        if key == "down":
+            switch_look()
+        elif key == "up":
+            switch_look(skins.prev_look(state["settings"].get("skin", skins.DEFAULT)))
+        elif key == "left":
+            close_picker("Shift+Left")
+
+    def overlay_screen():
+        # number of the screen the overlay sits on
+        return screen_number(tl.sct.monitors[1:], ov.spot[0])
+
+    def reset_position():
+        nr = overlay_screen()
+        if state["positions"].pop(str(nr), None) is None:
+            log("Overlay position: already default (screen %s)" % nr)
+        else:
+            if state["positions"]:
+                state["settings"]["positions"] = state["positions"]
+            else:
+                state["settings"].pop("positions", None)
+            save_settings(state["settings"])
+            log("Overlay position: reset (screen %s)" % nr)
+        place_overlay(monitors()[1])
+
+    def move_begin():
+        # the overlay is grabbed; where it goes stays provisional until it is saved
+        if state["pending"] is None:
+            if overlay_screen() is None:
+                place_overlay(monitors(refresh=True)[1])      # its screen is gone
+            nr, home = overlay_screen(), ov.spot
+            state["pending"] = (nr, state["positions"].get(str(nr)) or position_of(ov.area, ov.rect()), home)
+        state["step"] = None
+        log("Overlay position: moving (screen %s)" % state["pending"][0])
+
+    def move_to(rect):
+        # only the window moves, the page is not drawn again
+        nr, _, home = state["pending"]
+        pos = position_of(ov.area, rect)
+        state["pending"] = (nr, pos, home)
+        ov.place(home[0], pos["ax"], pos=pos)
+
+    def move_key(key, repeated=False):
+        # a key only repeats after its own press moved the overlay, not the one that opened the page
+        if repeated and (not state["step"] or state["step"][0] != key):
+            return
+        state["step"] = (key, state["step"][1] + 1 if repeated else 0)
+        move_to(moved(ov.area, ov.rect(), key, move_step(state["step"][1])))
+
+    def move_drag(phase, x, y):
+        # the left mouse button on the page "Move overlay"; nothing else in the overlay takes the mouse
+        rect = ov.rect()
+        if state["pending"] is None or not menu_open() or not rect or phase == "release":
+            state["drag"] = None
+        elif phase == "press":
+            state["drag"] = (x - rect[0], y - rect[1])
+        elif state["drag"]:
+            move_to(kept_inside(ov.area, (x - state["drag"][0], y - state["drag"][1]) + tuple(rect[2:])))
+    ov.on_drag = move_drag
+
+    def move_end():
+        pending = state["pending"]
+        state["pending"] = state["step"] = state["drag"] = None
+        return pending
+
+    def move_abort(reason):
+        # every way out of the page "Move overlay" but saving: the overlay is back where it was
+        pending = move_end()
+        if pending is None:
+            return False
+        nav = state["nav"]
+        nav_cancel(nav)
+        if nav["page"] == "move":
+            nav["page"], nav["item"] = "menu", MENU_ITEMS.index("move")
+        log("Overlay position: discarded (%s)" % reason)
+        place_overlay(pending[2])
+        return True
+
+    def move_save():
+        nr, pos, _ = move_end()
+        state["positions"][str(nr)] = pos
+        state["settings"]["positions"] = state["positions"]
+        save_settings(state["settings"])
+        log("Overlay position: saved (screen %s: %s %d, %s %d)" % (nr, pos["ax"], pos["dx"], pos["ay"], pos["dy"]))
+
     def menu_info():
-        # key bar and status line of the F10 menu, in the user's language
+        # everything the menu and the history page show besides the islands, in the user's language
         def key(name):
             return tr(name).split("\t")[-1]
         ctrl = ctrl_prefix()
@@ -3525,47 +4280,139 @@ def main():
             where = tr("status_game")
         else:
             where = "%s/%d" % (screen, max(1, state.get("screens", 1)))
-        return {"keys": [("F9", tr("key_scan")), (key("menu_last"), tr("key_last")), ("F10", tr("key_close")),
-                         (key("menu_screen"), tr("key_screen")), (ctrl + "F10", tr("key_look")),
-                         (key("menu_quit"), tr("key_quit"))],
+        nav, count = state["nav"], len(state["hist"])
+        sort = state["settings"].get("history_sort")
+        sort = sort if sort in SORTS else "old"
+        sound = tr("status_on") if gate.on else tr("status_off")
+        items = [("history", "%d/%d" % (count, HISTORY_MAX), None), ("skin", skins.title(ov.key), ctrl + "F10"),
+                 ("screen", where, key("menu_screen")),
+                 ("move", tr("move_custom" if str(overlay_screen()) in state["positions"] else "move_default"), None),
+                 ("sounds", sound, None)]
+        items = [{"id": i, "label": tr("item_" + i), "value": v, "key": k,
+                  "selected": nav["page"] == "menu" and n == nav["item"]} for n, (i, v, k) in enumerate(items)]
+        if nav["page"] == "move":
+            items = [{"id": i, "label": tr("move_" + i), "value": tr("move_on") if i == "go" and nav["grab"] else None,
+                      "key": None, "selected": n == nav["move"]} for n, i in enumerate(MOVE_ACTIONS)]
+        clear = (tr("hist_clear"), tr("hist_clear_ask", n=count), tr("hist_clear_ask2"))[nav["confirm"]]
+        actions = [("sort", tr("hist_sort"), tr("sort_" + sort), 0), ("clear", clear, None, nav["confirm"])]
+        shift = key("menu_screen")[:-3]                   # "Shift+" or "Umschalt+"
+        return {"page": nav["page"], "title": tr("move_title" if nav["page"] == "move" else "menu_title"), "items": items,
+                "history": {"count": count, "max": HISTORY_MAX, "sort": sort, "sort_label": tr("sort_" + sort),
+                            "length": state["hist_view"][1],
+                            "actions": [{"id": i, "label": lb, "value": v, "confirm": cf,
+                                         "selected": nav["page"] == "history" and n == nav["action"]}
+                                        for n, (i, lb, v, cf) in enumerate(actions)],
+                            "empty": (tr("hist_empty"), tr("hist_empty_sub"))},
+                "keys": [("F9", tr("key_scan")), (key("menu_last"), tr("key_last")), ("F10", tr("nav_done" if nav["grab"] else "key_close"))],
+                "nav": [(shift + "\u2191\u2193\u2190\u2192", tr("nav_move")), ("F10", tr("nav_done"))] if nav["grab"] else
+                       [(shift + "\u2191\u2193", tr("nav_select")), (shift + "\u2192", tr("nav_open")),
+                        (shift + "\u2190", tr("nav_back"))],
                 "status": [(tr("status_look"), skins.title(ov.key)), (tr("status_screen"), where),
-                           (tr("status_sound"), tr("status_on") if gate.on else tr("status_off"))]
+                           (tr("status_sound"), sound)]
                 + ([(tr("status_collect"), "%d/%d" % (collect_usage(collect_dir())[0], COLLECT_MAX_FILES))]
                    if state["settings"].get("collect") else []),
                 "version": "v" + APP_VERSION}
 
-    def show_menu():
-        # F10 view: recent scans (or the hint that there are none yet), key bar, status line; stays open
-        ov.show_history(state["history"], seconds=None, menu=menu_info())
+    def show_page():
+        # the page state["nav"] stands on; stays open
+        if state["nav"]["page"] == "history":
+            ov.show_history(state["hist_view"][0], seconds=None, menu=menu_info())
+        else:
+            ov.show_menu(menu_info())
+
+    def ask_expired(n):
+        if state["ask"] == n and state["nav"]["confirm"]:
+            nav_cancel(state["nav"])
+            if menu_open():
+                show_page()
+
+    def navigate(key):
+        # an arrow key on the open page; items with a key or a tray entry of their own do the same as those
+        if not menu_open():
+            return
+        nav = state["nav"]
+        on_menu = nav["page"] == "menu"
+        effect = nav_step(nav, key, len(state["hist"]))
+        state["ask"] += 1                         # a question asked before has been answered
+        if isinstance(effect, tuple):
+            move_key(effect[1])
+            return
+        if on_menu and (effect in MENU_ITEMS or effect == "grab"):
+            log("Menu: %s" % ("move" if effect == "grab" else effect))
+        if effect in ("skin", "screen", "sounds"):
+            events.put(("look" if effect == "skin" else effect,))
+            return
+        if effect == "close":
+            ov.hide()
+            state["nav"] = new_nav()
+            log("Overlay: hidden")
+            return
+        if effect == "ask":
+            log("History: clear asked (%d/2)" % nav["confirm"])
+            app.after(CLEAR_SECONDS * 1000, ask_expired, state["ask"])
+        elif effect == "sort":
+            sort = state["settings"].get("history_sort", "old")
+            state["settings"]["history_sort"] = next_sort(sort if sort in SORTS else "old")
+            save_settings(state["settings"])
+            refresh_history()
+            log("History: sort %s" % state["settings"]["history_sort"])
+        elif effect == "clear":
+            n = history_clear(state["hist"])
+            save_history(state["hist"])
+            refresh_history()
+            log("History: cleared (%d)" % n)
+        elif effect == "grab":
+            if on_menu:
+                log("Overlay: move")
+            move_begin()
+        elif effect == "move_save":
+            move_save()
+        elif effect == "move_cancel":
+            move_abort("cancel")
+        elif effect == "move_reset":
+            move_end()
+            reset_position()
+        elif effect in ("history", "back"):
+            log("Overlay: %s" % nav["page"])
+        if effect:
+            show_page()
 
     def toggle_overlay():
-        # F10: closes the look picker first; then hides a visible overlay, otherwise shows the menu
+        # F10: closes the look picker first; lets go of a grabbed overlay; then hides a visible one, otherwise shows the menu
         if picker_open():
             close_picker("F10")
             return
+        if nav_done(state["nav"]):
+            state["step"] = None
+            show_page()
+            log("Overlay position: placed")
+            return
+        move_abort("F10")
+        state["nav"] = new_nav()
         if ov.visible:
             ov.hide()
             log("Overlay: hidden")
             return
         game, target = monitors(refresh=True)
-        ov.place(target[0], target[1])
-        show_menu()
+        place_overlay(target)
+        show_page()
         log("Overlay: menu")
 
     def switch_screen():
         # Shift+F10: next screen, remembered in settings.json
+        back = view_below()
+        move_abort("screen")
         monitors(refresh=True)
         count = len(tl.sct.monitors[1:])
-        back = view_below()
         screen = next_screen(state["settings"].get("screen", "auto"), count)
         state["settings"]["screen"] = screen
         save_settings(state["settings"])
         game, target = monitors()
-        ov.place(target[0], target[1])
+        side = place_overlay(target)
         if picker_open() and busy.locked() and target[0] == game:
             close_picker("scan")                  # never onto the game screen while it is captured
         elif picker_open():
-            state["picker"].place(target[0], target[1], overlay=ov.rect())
+            state["picker"].place(target[0], side, work=ov.area, overlay=ov.rect(), pos=ov.pos)
             state["picker"].touch()
         if screen == "auto":
             sub = tr("screen_auto")
@@ -3596,10 +4443,14 @@ def main():
         guard_focus()
         try:
             while True:
-                ev = events.get_nowait()
+                ev = next_event()
+                if covers_game(ev):
+                    state["held"].append(ev)
+                    continue
                 if ev[0] == "quit":
-                    reason = ev[1] if len(ev) > 1 else "Shift+F9"
+                    reason = ev[1]
                     log("Exited (%s)" % reason)
+                    move_abort("quit")
                     try:
                         keyboard.unhook_all()
                     except Exception:
@@ -3627,22 +4478,35 @@ def main():
                 elif ev[0] == "loaded":
                     engine = state["engine"]
                     # one action per press, also while the key is held (see HotkeyWatcher)
-                    names = {"scan": HOTKEY_SCAN, "quit": HOTKEY_QUIT, "last": HOTKEY_LAST,
+                    names = {"scan": HOTKEY_SCAN, "last": HOTKEY_LAST,
                              "look": HOTKEY_LOOK, "toggle": HOTKEY_TOGGLE, "screen": HOTKEY_SCREEN}
                     for i in range(min(len(HOTKEY_PICK), len(skins.KEYS))):
                         names["pick%d" % i] = HOTKEY_PICK[i]          # direct keys of the look picker
+                    for k in HOTKEY_NAV:
+                        names["nav_" + k] = HOTKEY_NAV[k]             # arrow keys of the menu and the look picker
                     watcher = HotkeyWatcher({combo: action for action, combo in names.items()},
                                             key_scan_codes(keyboard), modifier_down)
 
                     def on_key(e, watcher=watcher, names=names):
                         try:
+                            if e.is_keypad:
+                                return                    # shares its scan codes with the arrow keys, is never one
                             action = watcher.feed(e.event_type == "down", e.scan_code, e.name, e.time)
+                            nav = state["nav"]
+                            if watcher.repeat and watcher.repeat.startswith("nav_") and nav["page"] == "move" \
+                                    and nav["grab"] and ov.visible and ov.view == "menu":
+                                events.put(("nav_repeat", watcher.repeat[4:]))      # held: goes on moving, and faster
+                                return
                             if action and action.startswith("pick") and not state.get("picker_open"):
                                 return                    # direct keys only act while the picker is open
+                            if action and action.startswith("nav_") and not (
+                                    state.get("picker_open") or ov.visible and ov.view in ("menu", "history")):
+                                return                    # arrow keys only act, and are only logged, on an open page or picker
                             if action:
                                 log("Hotkey: %s" % "+".join(k.capitalize() if k in HotkeyWatcher.MODIFIERS
                                                             else k.upper() for k in names[action].split("+")))
-                                events.put(("pick", int(action[4:])) if action.startswith("pick") else (action,))
+                                events.put(("pick", int(action[4:])) if action.startswith("pick") else
+                                           ("nav", action[4:]) if action.startswith("nav_") else (action,))
                         except Exception:
                             log(traceback.format_exc())
                     keyboard.hook(on_key)
@@ -3666,6 +4530,14 @@ def main():
                         switch_look(ev[1] if len(ev) > 1 else None)    # tray menu, or Ctrl+F10 in the picker
                     else:
                         open_picker()
+                elif ev[0] == "nav":
+                    if picker_open():
+                        navigate_picker(ev[1])
+                    else:
+                        navigate(ev[1])
+                elif ev[0] == "nav_repeat":
+                    if state["pending"] is not None and state["nav"]["grab"] and menu_open() and not picker_open():
+                        move_key(ev[1], repeated=True)
                 elif ev[0] == "pick":
                     if picker_open() and ev[1] < len(skins.KEYS):
                         switch_look(skins.KEYS[ev[1]])
@@ -3676,8 +4548,8 @@ def main():
                     state["settings"]["sounds"] = gate.on
                     save_settings(state["settings"])
                     log("Sounds: %s" % ("on" if gate.on else "off"))
-                    if ov.visible and ov.view == "history":
-                        show_menu()
+                    if menu_open():
+                        show_page()
                 elif ev[0] == "collect":
                     # tray switch: keep every F9 screenshot in Pictures\\SoT Map Analyzer
                     on = not state["settings"].get("collect")
@@ -3687,8 +4559,8 @@ def main():
                     log("Collecting screenshots: %s (%s)" % ("on" if on else "off", collect_dir()))
                     if on:
                         tray.notify(tr("notify_collect"))
-                    if ov.visible and ov.view == "history":
-                        show_menu()
+                    if menu_open():
+                        show_page()
                 elif ev[0] == "collect_off":
                     # limit reached or the folder cannot be written: switch off and say so
                     state["settings"]["collect"] = False
@@ -3696,8 +4568,8 @@ def main():
                     tray.collect_on = False
                     log("Collecting screenshots switched off: %s" % ev[1])
                     tray.notify(tr("notify_collect_full") if ev[1] == "full" else tr("notify_collect_error"), always=True)
-                    if ov.visible and ov.view == "history":
-                        show_menu()
+                    if menu_open():
+                        show_page()
                 elif ev[0] == "collect_open":
                     try:
                         os.makedirs(collect_dir(), exist_ok=True)
@@ -3736,14 +4608,15 @@ def main():
                         ov.finish_intro(tr("error_log"))
                     back = view_below()
                     if state.pop("menu_open", False):     # the scan failed: as after "nothing found"
-                        back = ("show_history",)
+                        back = ("show_menu",)             # the page itself is in state["nav"]
                     passing(back, OVERLAY_SECONDS, tr("error"), ev[1], RED, kind="error")
                 elif ev[0] == "result":
                     engine = state["engine"]
                     _, res, sure, ms, frames, target, game = ev
-                    ov.place(target[0], target[1])
+                    move_abort("result")
+                    place_overlay(target)
                     # a result stays until it is closed; a message passes, then an open menu comes back
-                    back = ("show_history",) if state.pop("menu_open", False) else None
+                    back = ("show_menu",) if state.pop("menu_open", False) else None
                     if not engine.names:
                         passing(back, OVERLAY_SECONDS, tr("no_maps"), tr("no_maps_sub"), RED, ms, kind="error")
                     elif not res or res[0][0] < 8:
@@ -3752,9 +4625,9 @@ def main():
                                 AMBER, ms, kind="none")
                     else:
                         thumb = engine.thumbs[engine.names.index(res[0][1])]
-                        state["history"] = add_to_history(state["history"],
-                                                          history_entry(res, sure, ms, thumb, frames))
-                        ov.show_result(res, sure, ms, thumb, frames, seconds=None, history=state["history"])
+                        state["last"] = scan_entry(res, sure, ms, thumb, frames)
+                        ov.show_result(res, sure, ms, thumb, frames, seconds=None,
+                                       note=collect_island(res[0][1]) if sure else None)
         except queue.Empty:
             pass
         app.after(8, pump)

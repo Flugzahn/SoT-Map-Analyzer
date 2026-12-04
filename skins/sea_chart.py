@@ -24,6 +24,7 @@ from . import frames
 from .sound import NAMES as SOUND_NAMES
 from .sound import SoundBase, glide, highpass, envelope, mix, normalize, noise, sine, lowpass
 from .frames import FrameChain
+from .sonar import _place_numbers
 
 NAME = "sea_chart"
 TITLE = "Sea Chart"
@@ -50,12 +51,24 @@ BURN = "#1a1008"
 NOTE_PAPER = "#e6d7b2"
 SEAL_RIM = "#c4553c"
 SEAL_EMBOSS = "#5e1a10"
+LIGHT = "#f6ead0"              # text on ink and on red wax
+OCHRE = "#d09a3a"              # paper of a warning
+MAP_PATCH = "#d1bd8e"          # under the numbers on the chart
+ARROWS = "\u2191\u2193\u2192\u2190"
 WINDOW_ALPHA = 0.94
 
 W = 580
 H0 = 392
-HS = 484                       # with the history strip (14 px gap to the footer)
-MENU_H = 72                    # F10 menu: the history view grows at the bottom by this much (stays within HS)
+MENU_PAGE_H = 372              # menu and "Move overlay": the rows share MENU_ROWS_H
+MENU_TOP, MENU_ROWS_H = 58, 222
+HIST_PAGE_H = 656              # history page, the same for every number of islands
+MX, MY, MC = 54, 56, 11        # its chart: left, top, size of a cell
+MG = MC * 26
+IX0, IX1 = 358, 550            # margin notes right of the chart: left and right edge
+SORT_Y0, SORT_Y1 = 134, 252    # note of the sorting
+CLEAR_Y0, CLEAR_Y1 = 266, 342  # note of "Clear history"
+LY, LH = 370, 220              # log: first line and height
+LOG_ROW, LOG_W = 44, 252       # pitch of its rows, width of a column
 EDGE = 28                      # width of the edge strips
 TILE_W, TILE_H = 262, 168              # parchment tile
 TW, TH = 130, 95
@@ -75,7 +88,7 @@ F_MARK = ("Constantia", 10, "bold")
 # World map
 GX, GY, CELL = 320, 56, 9
 GG = CELL * 26
-LEFT_END = 290                # right edge of the left column (history view)
+LEFT_END = 290                # right edge of the left column
 CONTENT_END = 272               # result view: the left column content ends here, leaving room for the row label
 
 # Result timeline (ms after show_result)
@@ -325,10 +338,14 @@ class _Parchment:
         self.tile_f = None
         self.images = {}
         rng = np.random.default_rng(4711)
-        self.edge_left = _outline(rng, HS)
-        self.edge_right = _outline(rng, HS)
+        self.edge_left = _outline(rng, 484)
+        self.edge_right = _outline(rng, 484)
         self.edge_top = _outline(rng, W)
         self.edge_bottom = _outline(rng, W)
+        # the history page is taller than the first 484 px; those stay as they are
+        rng3 = np.random.default_rng(4713)
+        self.edge_left = np.concatenate([self.edge_left, _outline(rng3, HIST_PAGE_H - 484)])
+        self.edge_right = np.concatenate([self.edge_right, _outline(rng3, HIST_PAGE_H - 484)])
         rng2 = np.random.default_rng(4712)
         self.side_left = _outline(rng2, 392)
         self.side_right = _outline(rng2, 392)
@@ -510,6 +527,23 @@ def setup(sma):
             text = text[:-1]
         return text.rstrip() + "\u2026"
 
+    def size_for(text, room, sizes):
+        """Largest of the sizes at which text fits into room, otherwise the last one."""
+        return next((pt for pt in sizes if _width_ink(text, pt) <= room), sizes[-1])
+
+    def fit_lines(text, room, sizes, count):
+        """Largest size at which text fits into that many lines of whole words: (size, lines)."""
+        for pt in sizes:
+            out = []
+            for word in text.split():
+                if out and _width_ink(out[-1] + " " + word, pt) <= room:
+                    out[-1] += " " + word
+                else:
+                    out.append(word)
+            if len(out) <= count and all(_width_ink(t, pt) <= room for t in out):
+                return pt, out
+        return sizes[-1], [fit(text, room, sizes[-1], _width_ink)]
+
     class Overlay(sma.Overlay):
         sound = None
 
@@ -533,6 +567,7 @@ def setup(sma):
             self.hide_job = None
             self.img = None
             self.map_box = None
+            self.route_key = None
             self.t_scan = None
             r.withdraw()
             r.update_idletasks()
@@ -723,15 +758,14 @@ def setup(sma):
                                   font=F_GRID_HI, anchor="e")
 
         # --- Result
-        def show_result(self, res, sure, ms, thumb, frame_count, seconds=sma.OVERLAY_SECONDS, history=None):
+        def show_result(self, res, sure, ms, thumb, frame_count, seconds=sma.OVERLAY_SECONDS, history=None, note=None):
             self.chain.stop()
             c = self.cv
             after_scan = self.view == "scanning"      # otherwise shown without a scan screen before it
             inl, name = res[0]
             second = res[1] if len(res) > 1 else (0, "-")
             grid, region = sma.INFO.get(name, ("?", "?"))
-            strip = bool(history) and len(history) > 1
-            h = HS if strip else H0
+            h = H0
             self.view = "result"
             self._paper(h)
             self._header(ms, rose=True)
@@ -820,8 +854,18 @@ def setup(sma):
             self._draw_grid(GX, GY, CELL, cell, sure)
             footer_y = h - 24
             c.create_text(30, footer_y, anchor="w", text=tr("footer"), fill=INK, font=F_FOOTER, width=W - 60)
-            if strip:
-                self._history_strip(history)
+            if note:                        # a slip of ochre paper under the chart
+                pt, lines = fit_lines(note, 224, (10, 9, 8), 2)
+                cut = note.find("\u00b7") + 1
+                halves = [note[:cut].strip(), note[cut:].strip()]
+                if len(lines) > 1 and cut and all(_width_ink(t, pt) <= 224 for t in halves):
+                    lines = halves                  # rather break at the dot
+                nw = max(_width_ink(t, pt) for t in lines) + 24
+                nh = 11 if len(lines) == 1 else 18
+                c.create_rectangle(W - 30 - nw, 349 - nh, W - 30, 349 + nh, fill=OCHRE, outline=INK)
+                for k, line in enumerate(lines):
+                    c.create_text(W - 30 - nw / 2.0, 349 + (k - (len(lines) - 1) / 2.0) * 15, text=line, fill=INK,
+                                  font=("Palatino Linotype", pt, "bold"))
 
             # underline below the name (0-300 ms)
             sb = max(60.0, min(name_w, 250.0))
@@ -959,168 +1003,399 @@ def setup(sma):
             if self.sound:
                 self.sound.play("sure" if sure else "unsure")
 
-        def _history_strip(self, history):
+        # --- Pages: the voyage on the chart above, the ship's log below
+        def _page_head(self, title, accent):
             c = self.cv
-            c.create_text(30, H0 - 28, anchor="w", text=tr("history"), fill=FADED_TEXT, font=F_LABEL)
-            n = len(history[:5])
-            bw = (W - 60 - 4 * 8) / 5.0
-            card_h = 61
-            offsets = (0, 2, -1, 1, -2)
-            cards = []
-            for i, e in enumerate(history[:5]):
-                x = 30 + i * (bw + 8)
-                y = H0 - 15 + offsets[i]
-                colour = INK if e["sure"] else PENCIL_TEXT
-                border = {} if e["sure"] else {"dash": (3, 2)}
-                ids = [c.create_polygon(x, y, x + bw, y + 1, x + bw - 1, y + card_h, x + 1, y + card_h - 1,
-                                        fill=NOTE_PAPER, outline=FADED if e["sure"] else PENCIL_DARK, width=1,
-                                        state="hidden", **border),
-                       c.create_text(x + 10, y + 15, anchor="w", text=e["grid"] + ("" if e["sure"] else " ?"),
-                                     fill=colour, font=("Palatino Linotype", 12, "bold"), state="hidden"),
-                       c.create_text(x + bw - 10, y + 15, anchor="e", text=e["time"], fill=FADED_TEXT, font=("Constantia", 8),
-                                     state="hidden"),
-                       c.create_text(x + 10, y + 32, anchor="w", text=short(e["name"], 12), fill=colour,
-                                     font=("Constantia", 8), state="hidden"),
-                       c.create_text(x + 10, y + 49, anchor="w", text=short(e["region"], 12), fill=FADED_TEXT,
-                                     font=("Constantia", 8, "italic"), state="hidden")]
-                if i == 0:
-                    ids.append(c.create_oval(x + bw - 15, y + 31, x + bw - 9, y + 37, fill=INK_RED, outline="", state="hidden"))
-                cards.append(ids)
+            pt = size_for(title, 300, (15, 14, 13, 12))
+            c.create_text(30, 34, anchor="w", text=fit(title, 300, pt, _width_ink), fill=accent,
+                          font=("Palatino Linotype", pt, "bold"))
 
-            def reveal(t):
-                for i, ids in enumerate(cards):
-                    if t >= i * 50:
-                        for oid in ids:
-                            c.itemconfig(oid, state="normal")
-                return t < (n - 1) * 50
-            self.chain.start(16, reveal)
-
-        # --- History
-        def _menu_panel(self, menu, h):
-            """F10 menu: keys as small paper tags pinned to the chart (two rows of three), below them the
-            status line in ink and the version next to a small wax seal."""
+        def _divider(self, y, accent=INK_RED):
+            """Dotted rule with a small diamond in the middle."""
             c = self.cv
-            y0 = h - 104
             mid = W / 2.0
-            c.create_line(30, y0, mid - 14, y0, fill=STAIN, dash=(1, 3))
-            c.create_line(mid + 14, y0, W - 30, y0, fill=STAIN, dash=(1, 3))
-            c.create_polygon(mid - 8, y0, mid, y0 - 4, mid + 8, y0, mid, y0 + 4, fill=INK_RED, outline="")
-            col = (W - 60) / 3.0
-            tilt = (1, -1, 0, -1, 1, 0)
-            for i, (key, label) in enumerate(menu["keys"]):
-                x = 30 + (i % 3) * col
-                y = y0 + 22 + (i // 3) * 26 + tilt[i] * 0.5
-                kw = _width_pal(key, 9) + 8
-                c.create_polygon(x, y - 9, x + kw, y - 9 + tilt[i] * 0.5, x + kw - 1, y + 9, x + 1, y + 9 - tilt[i] * 0.5,
-                                 fill=NOTE_PAPER, outline=FADED, width=1)
-                c.create_text(x + kw / 2.0, y, text=key, fill=INK, font=("Palatino Linotype", 9, "bold"))
-                c.create_text(x + kw + 7, y, anchor="w", text=fit(label, col - kw - 18, 9, _width_ink), fill=INK,
-                              font=("Constantia", 9, "italic"))
-            y1 = h - 46
-            c.create_line(30, y1, W - 30, y1, fill=STAIN, dash=(1, 3))
-            ys = h - 31
-            c.create_text(W - 30, ys, anchor="e", text=menu["version"], fill=FADED_TEXT, font=F_FOOTER)
-            sx = W - 30 - _width_ink(menu["version"], 8) - 10
-            x, end = 30.0, sx - 16
-            for k, (label, value) in enumerate(menu["status"]):
-                if k:
-                    c.create_text(x - 9, ys, text="\u00b7", fill=FADED_TEXT, font=("Constantia", 9, "bold"))
-                label = fit(label, max(12.0, (end - x) * 0.5), 8, _width_ink)
-                lw = _width_ink(label, 8)
-                value = fit(value, max(12.0, end - x - lw - 6), 9, _width_ink)
-                c.create_text(x, ys, anchor="w", text=label, fill=FADED_TEXT, font=F_FOOTER)
-                c.create_text(x + lw + 6, ys, anchor="w", text=value, fill=INK, font=("Palatino Linotype", 9, "bold"))
-                x += lw + 6 + _width_ink(value, 9) + 18
-            c.create_oval(sx - 5, ys - 5, sx + 5, ys + 5, fill=INK_RED, outline=SEAL_RIM)
-            c.create_oval(sx - 2, ys - 2, sx + 2, ys + 2, fill="", outline=SEAL_EMBOSS)
+            c.create_line(30, y, mid - 14, y, fill=FADED, dash=(1, 3))
+            c.create_line(mid + 14, y, W - 30, y, fill=FADED, dash=(1, 3))
+            c.create_polygon(mid - 8, y, mid, y - 4, mid + 8, y, mid, y + 4, fill=accent, outline="")
 
-        def show_history(self, history, seconds=None, menu=None):
-            self.chain.stop()
+        def _seal_mark(self, x, y, r=5):
             c = self.cv
-            self.view = "history"
-            h = H0 + MENU_H if menu else H0
-            self._paper(h)
-            entries = history[:5]
-            self.map_box = (GX, GY, GX + GG, GY + GG)
-            c.create_text(30, 34, anchor="w", text=tr("history"), fill=INK, font=("Palatino Linotype", 15, "bold"))
-            if entries:
-                c.create_text(30, 56, anchor="w", text=tr("history_sub", n=len(entries)), fill=FADED_TEXT,
-                              font=F_LABEL)
-            else:
-                # wrapped by Tk at the column edge; the line count is estimated generously (bold capitals
-                # in Palatino run wider than the ink estimate, above all in Greek and Cyrillic)
-                head = tr("no_scan_yet")
-                avail = LEFT_END - 36
-                rows = min(2, max(1, int(math.ceil(len(head) * 0.8 * 16 * 96 / 72.0 / avail))))
-                c.create_text(30, 104, anchor="nw", text=head, fill=INK_RED, font=("Palatino Linotype", 16, "bold"),
-                              width=avail)
-                c.create_text(30, 104 + rows * 27 + 12, anchor="nw", text=tr("no_scan_sub"), fill=INK,
-                              font=("Constantia", 10, "italic"), width=avail)
-            for i, e in enumerate(entries):
-                y = 88 + i * 52
-                colour = INK if e["sure"] else PENCIL_TEXT
-                c.create_oval(30, y - 10, 50, y + 10, outline=colour, width=1)
-                c.create_text(40, y, text=str(i + 1), fill=colour, font=("Constantia", 9, "bold"))
-                c.create_text(60, y - 10, anchor="w", text=short(e["name"], 18) + ("" if e["sure"] else " ?"), fill=colour,
-                              font=("Palatino Linotype", 12, "bold"))
-                c.create_text(60, y + 12, anchor="w", text=short(e["region"], 22) + "  ·  " + e["time"], fill=FADED_TEXT,
-                              font=("Constantia", 8, "italic"))
-                c.create_text(LEFT_END, y - 2, anchor="e", text=e["grid"] + ("" if e["sure"] else " ?"), fill=colour,
-                              font=("Palatino Linotype", 14, "bold"))
-                if i < len(entries) - 1:
-                    c.create_line(60, y + 26, LEFT_END, y + 26, fill=STAIN, dash=(1, 3))
-            c.create_text(GX, 34, anchor="w", text=tr("world_map"), fill=FADED_TEXT, font=F_LABEL)
-            self._draw_grid(GX, GY, CELL)
-            if menu:
-                self._menu_panel(menu, h)
-            else:
-                c.create_text(30, H0 - 26, anchor="w", text=tr("history_footer"), fill=INK, font=F_FOOTER, width=W - 60)
+            c.create_oval(x - r, y - r, x + r, y + r, fill=INK_RED, outline=SEAL_RIM)
+            c.create_oval(x - r * 0.45, y - r * 0.45, x + r * 0.45, y + r * 0.45, fill="", outline=SEAL_EMBOSS)
 
-            # route from oldest to newest, numbered points: sure as a cross, unsure as a hollow pencil circle
-            pts = []
+        def _key_tags(self, pairs, y):
+            """Keys as small paper tags with their labels on one line, spread over the full width. The arrows
+            are set in Consolas, which is known to have them."""
+            c = self.cv
+            room = W - 60.0
+
+            def parts(key):
+                cut = min([key.find(a) for a in ARROWS if a in key] or [len(key)])
+                return key[:cut], key[cut:]
+
+            def tag(key, pt):
+                a, b = parts(key)
+                return _width_ink(a, pt), len(b) * 0.6 * pt * 96 / 72.0
+
+            def needs(pt):
+                return [sum(tag(k, pt)) + 18 + _width_ink(t, pt) for k, t in pairs]
+            pt = 9 if sum(needs(9)) + 24 <= room else 8
+            gap = max(8.0, (room - sum(needs(pt))) / max(1, len(pairs) - 1))
+            cut = max(0.0, sum(needs(pt)) + 8.0 * (len(pairs) - 1) - room) / max(1, len(pairs))
+            x = 30.0
+            for key, label in pairs:
+                (a, b), (wa, wb) = parts(key), tag(key, pt)
+                kw = wa + wb + 11
+                lw = max(20.0, _width_ink(label, pt) - cut)
+                c.create_rectangle(x, y - 10, x + kw, y + 10, fill=NOTE_PAPER, outline=FADED)
+                if b:
+                    c.create_text(x + 5 + wa * 0.93, y, anchor="e", text=a, fill=INK, font=("Palatino Linotype", pt, "bold"))
+                    c.create_text(x + 5 + wa * 0.93, y, anchor="w", text=b, fill=INK, font=("Consolas", pt, "bold"))
+                else:
+                    c.create_text(x + kw / 2.0, y, text=a, fill=INK, font=("Palatino Linotype", pt, "bold"))
+                c.create_text(x + kw + 7, y, anchor="w", text=fit(label, lw + 0.5, pt, _width_ink), fill=INK,
+                              font=("Constantia", pt, "italic"))
+                x += kw + 7 + lw + gap
+
+        def _note(self, x0, y0, x1, y1, on, ear=9):
+            """A paper note with a dog-ear; the chosen one is soaked in ink."""
+            c = self.cv
+            c.create_rectangle(x0, y0, x1, y1, fill=INK if on else NOTE_PAPER, outline=INK if on else FADED)
+            c.create_polygon(x1 - ear, y0 - 1, x1 + 2, y0 - 1, x1 + 2, y0 + ear, fill=PARCHMENT, outline="")
+            c.create_polygon(x1 - ear, y0, x1 - ear, y0 + ear, x1, y0 + ear, fill=STAIN, outline=INK if on else FADED)
+
+        def show_menu(self, menu, seconds=None):
+            opened = not self.visible
+            self.chain.stop()
+            self.view = "menu"
+            c = self.cv
+            self._paper(MENU_PAGE_H)
+            self.map_box = None
+            self._page_head(menu["title"], INK)
+            ver = menu["version"]
+            c.create_text(W - 30, 34, anchor="e", text=ver, fill=FADED_TEXT, font=F_FOOTER)
+            x = W - 30 - _width_ink(ver, 8) - 12
+            self._seal_mark(x, 34)
+            for label, value in menu["status"][3:4]:
+                vx = x - 18
+                c.create_text(vx, 34, anchor="e", text=value, fill=INK, font=("Palatino Linotype", 9, "bold"))
+                lx = vx - _width_ink(value, 9) - 6
+                room = lx - 42 - min(300, _width_ink(menu["title"], 15))
+                c.create_text(lx, 34, anchor="e", text=fit(label, room, 8, _width_ink), fill=FADED_TEXT, font=F_FOOTER)
+
+            # The rows share the same height on both pages, so the window never changes size
+            pitch = MENU_ROWS_H / float(max(1, len(menu["items"])))
+            for i, it in enumerate(menu["items"]):
+                y0 = MENU_TOP + i * pitch
+                y1 = y0 + pitch - 5
+                y = (y0 + y1) / 2.0
+                on = it["selected"]
+                self._note(30, y0, W - 30, y1, on)
+                if on:
+                    self._seal_mark(45, y, 7)
+                text_col = LIGHT if on else INK
+                room = 350.0
+                if it["key"]:
+                    cap = _width_ink(it["key"], 9) + 12
+                    c.create_rectangle(412 - cap, y - 10, 412, y + 10, fill=INK if on else PARCHMENT,
+                                       outline=LIGHT if on else FADED)
+                    c.create_text(412 - cap / 2.0, y, text=it["key"], fill=LIGHT if on else FADED_TEXT,
+                                  font=("Palatino Linotype", 9, "bold"))
+                    room -= cap + 8
+                elif it["id"] == "history" and menu.get("history"):     # one ink dot per place, as on that page
+                    room = 230.0
+                    n = max(1, menu["history"]["max"])
+                    self._dots(312, 100.0 / n, y, n, menu["history"]["count"], 3.5, LIGHT if on else INK)
+                pt = size_for(it["label"], room, (13, 12, 11, 10, 9))
+                c.create_text(62, y, anchor="w", text=fit(it["label"], room, pt, _width_ink), fill=text_col,
+                              font=("Palatino Linotype", pt, "bold"))
+                if it["value"]:
+                    vt = size_for(it["value"], 104, (12, 11, 10, 9, 8))
+                    c.create_text(W - 44, y, anchor="e", text=fit(it["value"], 104, vt, _width_ink),
+                                  fill=LIGHT if on else INK_RED_TEXT, font=("Palatino Linotype", vt, "bold"))
+
+            # The keys that have no row of their own
+            self._key_tags(menu["keys"], MENU_PAGE_H - 74)
+            self._divider(MENU_PAGE_H - 54)
+            self._key_tags(menu["nav"], MENU_PAGE_H - 34)
+            self._page_open(seconds, None, opened)
+
+        def _page_open(self, seconds, frame, opened):
+            if frame:
+                self.chain.start(16, frame)
+            self._show(seconds)
+            if opened and self.sound:
+                self.sound.play("open")
+
+        def _dots(self, x, step, y, n, filled, r, color):
+            for k in range(n):
+                cx = x + k * step
+                self.cv.create_oval(cx - r, y - r, cx + r, y + r, fill=color if k < filled else "", outline=color)
+
+        def _sort_symbol(self, sort, x, y, color):
+            """Rising bars, falling bars or a route from a dot to a cross."""
+            c = self.cv
+            if sort == "route":
+                pts = ((-18, 6), (-6, -6), (6, 5), (17, -6))
+                c.create_line(*[v for dx, dy in pts for v in (x + dx, y + dy)], fill=color, width=2, dash=(3, 2))
+                for dx, dy in pts[:-1]:
+                    c.create_oval(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3, outline="", fill=color)
+                ex, ey = x + pts[-1][0], y + pts[-1][1]
+                c.create_line(ex - 4, ey - 4, ex + 4, ey + 4, fill=color, width=2)
+                c.create_line(ex - 4, ey + 4, ex + 4, ey - 4, fill=color, width=2)
+                return
+            for k in range(4):
+                tall = 4 + 4 * (k if sort == "old" else 3 - k)
+                c.create_line(x - 12 + 8 * k, y + 8, x - 12 + 8 * k, y + 8 - tall, fill=color, width=4)
+
+        def _margin(self, hist):
+            """Margin notes right of the chart: fill level, length and the two actions."""
+            c = self.cv
+            x0, x1 = IX0, IX1
+            text = tr("hist_count", n=hist["count"], max=hist["max"])
+            pt = size_for(text, x1 - x0, (11, 10, 9, 8))
+            c.create_text(x0, 65, anchor="w", text=fit(text, x1 - x0, pt, _width_ink), fill=INK,
+                          font=("Palatino Linotype", pt, "bold"))
+            n = max(1, hist["max"])
+            self._dots(x0 + 5, (x1 - x0 - 10.0) / max(1, n - 1), 87, n, hist["count"], 5, INK)
+            if hist["length"] is not None:
+                text = tr("hist_length", d=int(round(hist["length"])))
+                pt = size_for(text, x1 - x0, (14, 13, 12, 11, 10))
+                c.create_text(x0, 113, anchor="w", text=fit(text, x1 - x0, pt, _width_ink), fill=INK_RED_TEXT,
+                              font=("Palatino Linotype", pt, "bold"))
+            else:
+                c.create_line(x0, 113, x0 + 24, 113, fill=FADED, dash=(1, 3))
+            for act in hist["actions"]:
+                if act["id"] == "sort":
+                    self._sort_note(act, hist)
+                else:
+                    self._clear_note(act)
+
+        def _sort_note(self, act, hist):
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, SORT_Y0, SORT_Y1
+            on = act["selected"]
+            c.create_rectangle(x0, y0, x1, y1, fill=NOTE_PAPER, outline=INK if on else FADED, width=2 if on else 1)
+            c.create_rectangle(x0, y0, x1, y0 + 26, fill=INK if on else PARCHMENT, outline=INK if on else FADED)
+            if on:
+                self._seal_mark(x0 + 14, y0 + 13, 6)
+            pt = size_for(act["label"], x1 - x0 - 38, (11, 10, 9))
+            c.create_text(x0 + 28, y0 + 13, anchor="w", text=fit(act["label"], x1 - x0 - 38, pt, _width_ink),
+                          fill=LIGHT if on else INK, font=("Palatino Linotype", pt, "bold"))
+            value = act["value"] or hist["sort_label"]
+            room = x1 - x0 - 20
+            pt = size_for(value, room, (14, 13, 12, 11, 10, 9))
+            c.create_text(x0 + 10, y0 + 47, anchor="w", text=fit(value, room, pt, _width_ink), fill=INK_RED_TEXT,
+                          font=("Palatino Linotype", pt, "bold"))
+            step = (x1 - x0 - 18 + 6) / 3.0
+            for k, sort in enumerate(("old", "new", "route")):
+                tx = x0 + 9 + k * step
+                active = sort == hist["sort"]
+                c.create_rectangle(tx, y1 - 41, tx + step - 6, y1 - 9, fill=INK_RED if active else PARCHMENT,
+                                   outline=INK_RED_TEXT if active else FADED)
+                self._sort_symbol(sort, tx + (step - 6) / 2.0, y1 - 25, LIGHT if active else FADED_TEXT)
+
+        def _clear_note(self, act):
+            """At rest a quiet note; the first question is on ochre paper, the second under red wax with a
+            row of crosses."""
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, CLEAR_Y0, CLEAR_Y1
+            ask, on = act["confirm"], act["selected"]
+            mid = (x0 + x1) / 2.0
+            if not ask:
+                self._note(x0, y0, x1, y1, on)
+                if on:
+                    self._seal_mark(x0 + 14, (y0 + y1) / 2.0, 6)
+                pt, lines = fit_lines(act["label"], x1 - x0 - 46, (12, 11, 10, 9, 8), 2)
+                for k, line in enumerate(lines):
+                    y = (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 19
+                    c.create_text(x0 + 28, y, anchor="w", text=line, fill=LIGHT if on else INK,
+                                  font=("Palatino Linotype", pt, "bold"))
+                return
+            fill, ink = (OCHRE, INK) if ask == 1 else (INK_RED, LIGHT)
+            c.create_rectangle(x0, y0, x1, y1, fill=fill, outline=INK, width=2)
+            if ask == 2:
+                for k in range(13):
+                    x = mid + (k - 6) * 14
+                    c.create_line(x - 3, y0 + 5, x + 3, y0 + 11, fill=ink, width=2)
+                    c.create_line(x - 3, y0 + 11, x + 3, y0 + 5, fill=ink, width=2)
+            pt, lines = fit_lines(act["label"], x1 - x0 - 16, (11, 10, 9, 8), 2)
+            cut = act["label"].find("? ") + 1           # break after the question mark if both halves fit
+            if cut:
+                halves = [act["label"][:cut], act["label"][cut + 1:]]
+                half_pt = size_for(max(halves, key=lambda t: _width_ink(t, 11)), x1 - x0 - 16, (11, 10, 9, 8))
+                if half_pt >= pt and all(_width_ink(t, half_pt) <= x1 - x0 - 16 for t in halves):
+                    pt, lines = half_pt, halves
+            for k, line in enumerate(lines):
+                y = y0 + (29 if ask == 1 else 34) + (k - (len(lines) - 1) / 2.0) * 17
+                c.create_text(mid, y, text=line, fill=ink, font=("Palatino Linotype", pt, "bold"))
+            # three presses, the ones already made are filled
+            for k in range(3):
+                x = mid + (k - 1) * 26
+                c.create_oval(x - 5, y1 - 15, x + 5, y1 - 5, outline=ink, width=2, fill=ink if k < ask else fill)
+
+        def _voyage(self, entries):
+            """Chart with the route in red ink. Returns the legs as (line, arrow, p, q) and the marks as one
+            list of canvas ids per point; everything is drawn in full."""
+            c = self.cv
+            self._draw_grid(MX, MY, MC)
+            x1, y1 = MX + MG, MY + MG
+            self.map_box = (MX, MY, x1, y1)
+            spots = []
             for i, e in enumerate(entries):
                 z = _parse_grid(e["grid"])
                 if z:
-                    pts.append((GX + z[0] * CELL + CELL / 2.0, GY + z[1] * CELL + CELL / 2.0, i, e["sure"]))
-            pts.reverse()
-            seg = list(zip(pts, pts[1:]))
-            lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in seg]
-            total = sum(lengths) or 1.0
-            lines = [c.create_line(a[0], a[1], a[0], a[1], fill=INK_RED, width=2, dash=(2, 4)) for a, _ in seg]
-            marks = []
-            for k, (x, y, i, sure) in enumerate(pts):
-                if sure:
-                    ids = [c.create_line(x - 5, y - 5, x + 5, y + 5, fill=INK_RED, width=2, state="hidden"),
-                           c.create_line(x + 5, y - 5, x - 5, y + 5, fill=INK_RED, width=2, state="hidden")]
-                else:
-                    ids = [c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=PARCHMENT, outline=PENCIL_DARK, width=2,
-                                         state="hidden")]
-                right = x < GX + GG - 24
-                nx = x + 12 if right else x - 12
-                ny = y - 12 if y > GY + 20 else y + 12
-                ids.append(c.create_rectangle(nx - 4 if right else nx - 12, ny - 9, nx + 12 if right else nx + 4, ny + 9,
-                                              fill=_blend(PARCHMENT, STAIN, 0.25), outline="", state="hidden"))
-                ids.append(c.create_text(nx, ny, anchor="w" if right else "e",
-                                         text=str(i + 1), fill=INK_RED_TEXT if sure else PENCIL_TEXT, font=("Constantia", 9, "bold"),
-                                         state="hidden"))
-                fraction = sum(lengths[:k]) / total if k else 0.0
-                marks.append((fraction, ids))
+                    spots.append((MX + z[0] * MC + MC / 2.0, MY + z[1] * MC + MC / 2.0, i, e.get("sure", True)))
+            pts = [s[:2] for s in spots]
+            last = len(pts) - 1
+            if not pts:
+                self._compass(MX + MG / 2.0, MY + MG / 2.0 + 6, 46)
+                return [], []
 
-            def frame(t):
-                u = _ease_out(t, 0, 600) if len(pts) > 1 else 1.0
-                s = u * total
-                for j, ((a, b), l) in enumerate(zip(seg, lengths)):
-                    v = max(0.0, min(1.0, (s - sum(lengths[:j])) / l)) if l else 1.0
-                    c.coords(lines[j], a[0], a[1], a[0] + (b[0] - a[0]) * v, a[1] + (b[1] - a[1]) * v)
-                for fraction, ids in marks:
-                    if u >= fraction - 1e-6:
-                        for oid in ids:
-                            c.itemconfig(oid, state="normal")
-                return t < 600
-            self.chain.start(16, frame)
-            self._show(seconds)
-            if self.sound:
-                self.sound.play("open")
+            def tone(i):                # the quill runs dry on the way: full ink at the start, lighter towards the end
+                return _blend(INK_RED, PARCHMENT, 0.35 * i / float(max(1, last)))
+            legs = []
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                legs.append([c.create_line(p[0], p[1], q[0], q[1], fill=tone(i), width=2, dash=(4, 3)), None, p, q])
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < 30:
+                    continue
+                ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+                ax, ay = p[0] + ux * (d * 0.5 + 4), p[1] + uy * (d * 0.5 + 4)
+                legs[i][1] = c.create_polygon(ax, ay, ax - 10 * ux - 5 * uy, ay - 10 * uy + 5 * ux,
+                                              ax - 10 * ux + 5 * uy, ay - 10 * uy - 5 * ux, fill=tone(i), outline="")
+            ends = [i in (0, last) for i in range(len(pts))]
+            labels = [str(s[2] + 1) for s in spots]
+            sizes = [(len(t) * (8.5 if e else 7.5) + 4, 18 if e else 16) for t, e in zip(labels, ends)]
+            radii = [8 if e else 4 for e in ends]
+            where = _place_numbers(pts, sizes, radii, self.map_box)
+            marks = []
+            for i, ((px, py), (x, y), (w, hh), r) in enumerate(zip(pts, where, sizes, radii)):
+                ids = []
+                if math.hypot(x - px, y - py) > r + max(w, hh) / 2.0 + 6:
+                    ids.append(c.create_line(px, py, x, y, fill=FADED))
+                marks.append(ids)
+            for (x, y), (w, hh), ids in zip(where, sizes, marks):
+                ids.append(c.create_rectangle(x - w / 2.0, y - hh / 2.0, x + w / 2.0, y + hh / 2.0,
+                                              fill=MAP_PATCH, outline=""))
+            for i, ((x, y), ids) in enumerate(zip(pts, marks)):
+                sure = spots[i][3]
+                if i == 0:                              # the start is a ringed dot, the end a cross
+                    ids.append(c.create_oval(x - 8, y - 8, x + 8, y + 8, fill=MAP_PATCH, outline=INK, width=2))
+                    ids.append(c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=INK, outline=""))
+                elif i == last:
+                    ids.append(c.create_line(x - 7, y - 7, x + 7, y + 7, fill=INK_RED, width=3))
+                    ids.append(c.create_line(x + 7, y - 7, x - 7, y + 7, fill=INK_RED, width=3))
+                elif sure:
+                    ids.append(c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=INK, outline=""))
+                else:
+                    ids.append(c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=MAP_PATCH, outline=PENCIL_DARK, width=2))
+            for i, ((x, y), t, e) in enumerate(zip(where, labels, ends)):
+                marks[i].append(c.create_text(x, y, text=t, fill=INK_RED_TEXT if i == last and last else INK,
+                                              font=("Constantia", 11 if e else 10, "bold")))
+            return legs, marks
+
+        def _log(self, entries, empty):
+            """Two even columns of up to five islands: name, then square, region and time."""
+            c = self.cv
+            n = len(entries)
+            rows = (n + 1) // 2
+            free = LY + rows * LOG_ROW
+            if n and LY + LH - free >= 40:              # open water below a short list instead of blank lines
+                for k in range(int((LY + LH - free - 14) // 22)):
+                    y = free + 20 + k * 22
+                    for j in range(4 - k % 2):
+                        c.create_line(*[v for p in _wave(64 + 130 * j + 65 * (k % 2), y, 62, 3, 24, 2.0) for v in p],
+                                      fill=SEA_BLUE, width=1, smooth=True)
+            if not n:
+                head, sub = empty
+                pt = size_for(head, W - 90, (20, 19, 18, 17, 16, 15, 14))
+                c.create_text(W / 2, LY + 74, text=fit(head, W - 90, pt, _width_ink), fill=INK_RED_TEXT,
+                              font=("Palatino Linotype", pt, "bold"))
+                wave = _wave(W / 2 - 120, LY + 100, 240, 1.0, 30, 3.0)
+                c.create_line(*[v for p in wave for v in p], fill=INK, width=2, smooth=True)
+                sp = size_for(sub, W - 80, (11, 10, 9))
+                c.create_text(W / 2, LY + 124, text=fit(sub, W - 80, sp, _width_ink), fill=INK,
+                              font=("Constantia", sp, "italic"))
+                return
+            for i, e in enumerate(entries):
+                x = 30 + (LOG_W + 16) * (i // rows)
+                top = LY + (i % rows) * LOG_ROW
+                y = top + LOG_ROW / 2.0
+                sure = e.get("sure", True)
+                colour = INK if sure else PENCIL_TEXT
+                if i % rows == 0:
+                    c.create_line(x, top, x + LOG_W, top, fill=FADED)
+                if i % rows == rows - 1 or i == n - 1:
+                    c.create_line(x, top + LOG_ROW, x + LOG_W, top + LOG_ROW, fill=FADED)
+                else:
+                    c.create_line(x, top + LOG_ROW, x + LOG_W, top + LOG_ROW, fill=FADED, dash=(1, 3))
+                end = i == n - 1 and n > 1
+                if i == 0 or end:                       # like the marks on the chart: ink at the start, red at the end
+                    c.create_oval(x, y - 11, x + 22, y + 11, fill=INK_RED if end else INK,
+                                  outline=SEAL_RIM if end else INK)
+                c.create_text(x + 11, y, text=str(i + 1), fill=LIGHT if i == 0 or end else INK,
+                              font=("Constantia", 10, "bold"))
+                room = LOG_W - 30
+                pt = size_for(e["name"], room, (12, 11, 10))
+                c.create_text(x + 30, y - 9, anchor="w", text=fit(e["name"], room, pt, _width_ink), fill=colour,
+                              font=("Palatino Linotype", pt, "bold"))
+                grid = e["grid"] + ("" if sure else " ?")
+                gw = _width_ink(grid, 11)
+                c.create_text(x + 30, y + 11, anchor="w", text=grid, fill=INK_RED_TEXT if sure else PENCIL_TEXT,
+                              font=("Palatino Linotype", 11, "bold"))
+                c.create_text(x + 30 + gw + 8, y + 11, anchor="w",
+                              text=fit(e["region"], room - gw - 8 - 44, 9, _width_ink), fill=FADED_TEXT, font=F_LABEL)
+                c.create_text(x + LOG_W, y + 11, anchor="e", text=e["time"], fill=FADED_TEXT, font=("Constantia", 9))
+
+        def show_history(self, entries, seconds=None, menu=None):
+            entries = list(entries)[:sma.HISTORY_MAX]
+            hist = (menu or {}).get("history") or {
+                "count": len(entries), "max": sma.HISTORY_MAX, "sort": None, "sort_label": "", "length": None,
+                "actions": [], "empty": ("", "")}
+            key = (hist["sort"], tuple(e["grid"] for e in entries))
+            opened = not self.visible
+            # moving between the two actions redraws the page without the entrance
+            entering = opened or self.view != "history" or key != self.route_key
+            self.chain.stop()
+            self.view = "history"
+            self.route_key = key
+            c = self.cv
+            self._paper(HIST_PAGE_H)
+            ask = max([a["confirm"] for a in hist["actions"]] or [0])
+            self._page_head(tr("hist_title"), INK_RED_TEXT if ask else INK)
+            legs, marks = self._voyage(entries)
+            self._margin(hist)
+            self._log(entries, hist["empty"])
+            if menu:
+                self._divider(HIST_PAGE_H - 54)
+                self._key_tags(menu["nav"], HIST_PAGE_H - 34)
+
+            # Entrance: the route is drawn in ink, each point appears when the quill reaches it (0-600 ms)
+            frame = None
+            if entering and legs:
+                lengths = [math.hypot(q[0] - p[0], q[1] - p[1]) for _, _, p, q in legs]
+                total = sum(lengths) or 1.0
+                begin = [sum(lengths[:k]) for k in range(len(marks))]
+                for line, arrow, p, q in legs:
+                    c.coords(line, p[0], p[1], p[0], p[1])
+                for oid in [a for _, a, _, _ in legs if a] + [o for ids in marks[1:] for o in ids]:
+                    c.itemconfig(oid, state="hidden")
+
+                def frame(t):
+                    s = _ease_out(t, 0, 600) * total
+                    for (line, arrow, p, q), b, l in zip(legs, begin, lengths):
+                        v = max(0.0, min(1.0, (s - b) / l)) if l else 1.0
+                        c.coords(line, p[0], p[1], p[0] + (q[0] - p[0]) * v, p[1] + (q[1] - p[1]) * v)
+                        if arrow and v > 0.6:
+                            c.itemconfig(arrow, state="normal")
+                    for b, ids in zip(begin, marks):
+                        if s >= b - 1e-6 * total:
+                            for oid in ids:
+                                c.itemconfig(oid, state="normal")
+                    return t < 600
+            self._page_open(seconds, frame, opened)
 
     class Splash:
         sound = None

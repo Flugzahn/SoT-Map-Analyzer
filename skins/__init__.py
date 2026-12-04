@@ -110,6 +110,13 @@ def next_look(current):
     return KEYS[(KEYS.index(current) + 1) % len(KEYS)]
 
 
+def prev_look(current):
+    """Key before `current`; unknown values as in next_look."""
+    if current not in KEYS:
+        return KEYS[1]
+    return KEYS[(KEYS.index(current) - 1) % len(KEYS)]
+
+
 def load(key, sma):
     """(Overlay, Splash, Sound) of a look. Sound is None for classic.
     Raises KeyError for an unknown key; any error of the look itself passes through."""

@@ -9,7 +9,8 @@ right; the dial is decoration.
 Timing: the outer ring stops at 220 ms, the inner one at 300 ms, each with 4 degrees of
 overshoot and a 60 ms settle back. The "sure" sound snaps at 300 ms as well (ticks at
 0, 30, 70, 120, 180 ms), so picture and sound coincide. After 1200 ms everything is
-still, in the history view too (a quarter turn that ends at 600 ms).
+still. On the history page the two rings are unrolled into rulers along the map; their
+windows slide onto the first island and snap at 220 and 300 ms as well.
 
 All animation runs through the frame chain; every show_* method and hide() starts with
 stop(). The dial is an opaque image computed once; the ring lettering consists of
@@ -22,6 +23,7 @@ import numpy as np
 
 from .sound import SoundBase, envelope, highpass, lowpass, mix, noise, normalize, sine
 from .frames import FrameChain
+from .sonar import _place_numbers
 
 NAME = "cipher"
 TITLE = "Cipher"
@@ -33,17 +35,32 @@ IVORY, POINTER_RED, LINE, AMBER_TONE = "#f2ecdc", "#d2452f", "#2a2a2e", "#e08a2e
 # So small text uses a lighter step between dark gold and gold.
 GOLD_M = "#a38d57"
 GOLD_SIG = "#8f7b48"               # signature: dark gold, lightened just enough to reach 4.5:1
+RED_PLATE = "#b53a26"              # red surface under ivory text (4.5:1)
+RED_TEXT = "#e4604c"               # red of small text on black (above 4.5:1)
 KEY = "#ff00fe"
 
 # The window is 48 px taller so the world map fits below the right column.
 W, H0 = 600, 408
-HL = H0 + 92                       # with history strip
 BEVEL = 14
 CX, CY = 170, 194                  # dial centre in the overlay
 TX = 340                           # right-hand text starts here
 MX, MY, MZ = 439, 250, 5           # small world map (130 x 130, 5 px cells), right-aligned below the column
 FOOTER_Y = H0 - 16                   # footer line
-MENU_H = 80                        # F10 menu: the window grows at the bottom by this much
+
+# Menu page (also "Move overlay"): both have the same size, the rows share the height
+PAGE_X = 24                        # margin of the pages
+MENU_PAGE_H = 352
+MENU_TOP, MENU_ROWS_H = 54, 215
+
+# History page: map with its two rulers on the left, actions beside it, list below
+HIST_PAGE_H = 648                  # the same for every number of islands
+PX, PY, PC = 60, 78, 11            # map: left, top, size of a cell
+PG = PC * 26
+IX0, IX1 = 370, 576                # actions: left and right edge
+SORT_Y0, SORT_Y1 = 130, 264        # plate of the sorting
+CLEAR_Y0, CLEAR_Y1 = 278, 364      # plate of "Clear history"
+LY, LH = 378, 225                  # list: first line and height
+LOG_ROW, LOG_W = 45, 268           # pitch of its rows, width of a column
 
 # Dial radii in units (scale 1 = overlay)
 R_A, R_LT, R_T, R_TS, R_NUM, R_I, R_B = 150, 137, 124, 118, 108, 97, 70
@@ -54,6 +71,8 @@ WINDOW_HALF = 6.4                 # half angle of the window
 FONT_UI = "Segoe UI"
 FONT_BAHN = "Bahnschrift"
 FONT_GEORGIA = "Georgia"
+FONT_ARROWS = "Consolas"
+ARROWS = "↑↓→←"
 
 
 # ----------------------------------------------------------------------------
@@ -413,6 +432,20 @@ def _text_width(text, pt, face="seg"):
     return em * n * 1.03
 
 
+def size_for(text, room, face, sizes):
+    """Largest size at which text fits into room, otherwise the smallest."""
+    return next((pt for pt in sizes if _text_width(text, pt, face) <= room), sizes[-1])
+
+
+def fit_lines(text, room, sizes):
+    """Largest size at which bold text fits into room on at most two lines: (size, lines)."""
+    for pt in sizes:
+        lines = _wrap(text, pt, "seg_b", room)[0].split("\n")
+        if all(_text_width(t, pt, "seg_b") <= room for t in lines):
+            return pt, lines
+    return sizes[-1], [_fitted(t, sizes[-1], "seg_b", room) for t in lines]
+
+
 def setup(sma):
     tr = sma.tr
     _short = sma._short
@@ -556,6 +589,7 @@ def setup(sma):
             self.pulse_job = None
             self.img = None
             self.map_box = None
+            self.route_key = None          # sorting and cells of the route shown last
             # Ring angles (degrees, clockwise); kept across views
             self.angle_out, self.angle_in = 0.0, 0.0
             self.base = None               # dial: computed on first show and kept
@@ -787,7 +821,7 @@ def setup(sma):
             c.tag_raise(marker)
             return marker, ring
 
-        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None):
+        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None, note=None):
             self._stop()
             self.view = "result"
             c = self.cv
@@ -795,10 +829,8 @@ def setup(sma):
             second = res[1] if len(res) > 1 and res[1] else (0, "-")
             grid, region = INFO.get(name, ("?", "?"))
             cell = _cell(grid)
-            has_strip = bool(history) and len(history) > 1
-            h = HL if has_strip else H0
             accent = GOLD if sure else AMBER_TONE
-            self._base(h)
+            self._base(H0)
             try:
                 self._center(_island_round(thumb, R_B), R_B, soft=6.0)
             except Exception:
@@ -886,7 +918,12 @@ def setup(sma):
             marker, ring = self._world_map(cell, sure, accent)
             c.create_text(24, FOOTER_Y, anchor="w", text="%d ms" % ms, fill=GOLD_M, font=(FONT_UI, 8))
             c.create_text(W // 2 - 20, FOOTER_Y, text=tr("footer"), fill=GOLD_M, font=(FONT_UI, 8), width=W - 40)
-            plates = self._strip(history) if has_strip else []
+            if note:                        # a plate under the dial
+                pt = size_for(note, 284, "seg_b", (9, 8))
+                text = _fitted(note, pt, "seg_b", 284)
+                half = _text_width(text, pt, "seg_b") / 2.0 + 10
+                self._plate(CX - half, 353, CX + half, 375, SURFACE, AMBER_TONE, 1, 5)
+                c.create_text(CX, 364, text=text, fill=AMBER_TONE, font=(FONT_UI, pt, "bold"))
 
             # --- Ring timing: the outer ring stops at 220 ms, the inner one at 300 ms
             angle_out0, angle_in0 = self.angle_out, self.angle_in
@@ -964,225 +1001,446 @@ def setup(sma):
                         my = MY + row * MZ + MZ / 2.0
                         c.coords(ring, mx - 7, my - 7, mx + 7, my + 7)
                         c.itemconfig(ring, state="normal")
-                # Strip: plates drop in one after another from above (50 ms each, 6 px)
-                for i, (tag, offset) in enumerate(plates):
-                    t0 = i * 50
-                    if t >= t0 and offset[0] is None:
-                        offset[0] = -6.0
-                        c.itemconfig(tag, state="normal")
-                    if offset[0] is not None and offset[0] < 0:
-                        want = -6.0 * (1.0 - _ease_out((t - t0) / 50.0))
-                        want = 0.0 if t >= t0 + 50 else want
-                        c.move(tag, 0, want - offset[0])
-                        offset[0] = want
                 return t < 420
             done_window, done_pointer, done_accent = [False], [False], [False]
             self._show(seconds)
             self.chain.start(16, frame)
             self._play("sure" if sure else "unsure")
 
-        def _strip(self, history):
-            """Five dark plates with a gold border below the result; they start hidden and
-            6 px higher. The newest has a 2 px border, unsure ones a dashed amber border."""
+        # --- Pages: menu, "Move overlay" and history -----------------------------
+        def _plate(self, x0, y0, x1, y1, fill, outline, width=1, b=5):
+            """Bevelled plate, the shape of the window frame in small."""
+            return self.cv.create_polygon(x0 + b, y0, x1 - b, y0, x1, y0 + b, x1, y1 - b, x1 - b, y1, x0 + b, y1,
+                                          x0, y1 - b, x0, y0 + b, fill=fill, outline=outline, width=width)
+
+        def _pointer_mark(self, x, y):
+            """The red pointer of the dial, pointing at the chosen text."""
+            self.cv.create_polygon(x, y - 7, x + 12, y, x, y + 7, fill=POINTER_RED, outline=BLACK)
+
+        def _page(self, title, accent, h):
+            """Frame and header of a page: a tiny dial, the program, the title of the page on the right."""
             c = self.cv
-            n = 5
-            gap = 8
-            w = (W - 32 - (n - 1) * gap) / float(n)
-            y0, y1 = H0 + 4, H0 + 80
-            b = 8
-            out = []
-            for i, e in enumerate(history[:5]):
-                tag = "plakette%d" % i
-                x0 = 16 + i * (w + gap)
-                x1 = x0 + w
-                certain = e.get("sure", True)
-                acc = GOLD if certain else AMBER_TONE
-                stroke = 2 if i == 0 else 1
-                pts = (x0 + b, y0 - 6, x1 - b, y0 - 6, x1, y0 + b - 6, x1, y1 - b - 6, x1 - b, y1 - 6,
-                       x0 + b, y1 - 6, x0, y1 - b - 6, x0, y0 + b - 6)
-                if certain:
-                    c.create_polygon(*pts, fill=SURFACE, outline=acc, width=stroke, tags=tag, state="hidden")
+            self._resize(h)
+            c.delete("all")
+            self.map_box = None
+            frame_polygon(c, W, h)
+            if accent != GOLD:                          # a question colours the frame
+                d, e = 4, BEVEL + 2
+                c.create_polygon(e, d, W - 1 - e, d, W - 1 - d, e, W - 1 - d, h - 1 - e, W - 1 - e, h - 1 - d,
+                                 e, h - 1 - d, d, h - 1 - e, d, e, fill="", outline=accent, width=2)
+            x, y = PAGE_X + 9, 24
+            c.create_oval(x - 9, y - 9, x + 9, y + 9, fill=SURFACE, outline=GOLD_D, width=1)
+            c.create_oval(x - 4, y - 4, x + 4, y + 4, fill="", outline=GOLD_D, width=1)
+            c.create_rectangle(x - 2, y - 11, x + 2, y - 4, fill=BLACK, outline=accent)
+            c.create_text(PAGE_X + 28, y, anchor="w", text="MAP ANALYZER", fill=IVORY, font=(FONT_GEORGIA, 11, "bold"))
+            spaced = _spaced(title)
+            if _text_width(spaced, 8) > 200:
+                spaced = _fitted(title, 8, "seg", 200)
+            c.create_text(W - PAGE_X, y, anchor="e", text=spaced, fill=accent, font=(FONT_UI, 8))
+            c.create_line(PAGE_X, 42, W - PAGE_X, 42, fill=LINE)
+            return W - PAGE_X - _text_width(spaced, 8)
+
+        def _page_open(self, seconds, frame, opened):
+            self._show(seconds)
+            if frame:
+                self.chain.start(16, frame)
+            if opened:
+                self._play("open")
+
+        def _key_plates(self, pairs, y):
+            """Keys as small plates with their labels on one line, spread over the full width. The arrows are
+            set in Consolas, which is known to have them."""
+            c = self.cv
+            room = W - 2.0 * PAGE_X
+
+            def parts(key):
+                cut = min([key.find(a) for a in ARROWS if a in key] or [len(key)])
+                return key[:cut], key[cut:]
+
+            def wide(key, pt):
+                a, b = parts(key)
+                return _text_width(a, pt, "bahn_b") + (2 if a and b else 0), len(b) * 0.6 * pt * 96 / 72.0
+
+            def needs(pt):
+                return [sum(wide(k, pt)) + 19 + _text_width(t, pt) for k, t in pairs]
+            pt = 9 if sum(needs(9)) + 24 <= room else 8
+            gap = max(8.0, (room - sum(needs(pt))) / max(1, len(pairs) - 1))
+            cut = max(0.0, sum(needs(pt)) + 8.0 * (len(pairs) - 1) - room) / max(1, len(pairs))
+            x = float(PAGE_X)
+            for key, label in pairs:
+                (a, b), (wa, wb) = parts(key), wide(key, pt)
+                kw = wa + wb + 12
+                lw = max(20.0, _text_width(label, pt) - cut)
+                self._plate(x, y - 10, x + kw, y + 10, SURFACE, GOLD_D, 1, 4)
+                if b:
+                    # the estimate for Bahnschrift runs wide, so the two halves meet a little further left
+                    mid = x + 6 + wa * 0.94
+                    c.create_text(mid - 1, y, anchor="e", text=a, fill=GOLD, font=(FONT_BAHN, pt, "bold"))
+                    c.create_text(mid + 1, y, anchor="w", text=b, fill=GOLD, font=(FONT_ARROWS, pt, "bold"))
                 else:
-                    c.create_polygon(*pts, fill=SURFACE, outline=acc, width=stroke, tags=tag, state="hidden",
-                                     dash=(4, 3))
-                coord = e.get("grid", "?") + ("" if certain else " ?")
-                # Coordinate and time share the line: if it gets tight, the coordinate goes one size smaller
-                coord_pt = 14
-                while coord_pt > 11 and _text_width(coord, coord_pt, "bahn_b") + 8 + _text_width(e.get("time", ""), 8) > (w - 19) * 0.88:
-                    coord_pt -= 1
-                c.create_text(x0 + 10, y0 + 2 + (14 - coord_pt), anchor="nw", text=coord, fill=acc,
-                              font=(FONT_BAHN, coord_pt, "bold"), tags=tag, state="hidden")
-                c.create_text(x1 - 9, y0 + 6, anchor="ne", text=e.get("time", ""), fill=GOLD_M,
-                              font=(FONT_UI, 8), tags=tag, state="hidden")
-                free = (w - 20) * 0.88
-                nm = e.get("name", "")
-                k = len(nm)
-                while k > 6 and _text_width(_short(nm, k), 9, "seg_b") > free:
-                    k -= 1
-                c.create_text(x0 + 10, y0 + 32, anchor="nw", text=_short(nm, k), fill=IVORY,
-                              font=(FONT_UI, 9, "bold"), tags=tag, state="hidden")
-                rg = e.get("region", "")
-                k = len(rg)
-                while k > 6 and _text_width(_short(rg, k), 8) > free:
-                    k -= 1
-                c.create_text(x0 + 10, y0 + 51, anchor="nw", text=_short(rg, k), fill=GOLD_M,
-                              font=(FONT_UI, 8), tags=tag, state="hidden")
-                out.append((tag, [None]))
-            return out
+                    c.create_text(x + kw / 2.0, y, text=a, fill=GOLD, font=(FONT_BAHN, pt, "bold"))
+                c.create_text(x + kw + 7, y, anchor="w", text=_fitted(label, pt, "seg", lw + 0.5), fill=IVORY,
+                              font=(FONT_UI, pt))
+                x += kw + 7 + lw + gap
 
-        def _menu_panel(self, menu, h):
-            """F10 menu: two rows of three gold key plates (like the list's number plates), below them
-            the status line behind a small dial with its window at 12 o'clock."""
-            c = self.cv
-            x_l, x_r = 24, W - 24
-            y0 = H0 - 30
-            c.create_line(x_l, y0, x_r, y0, fill=LINE)
-            c.create_line(W // 2 - 30, y0, W // 2 + 30, y0, fill=GOLD_D)
-            c.create_polygon(W // 2, y0 - 4, W // 2 + 4, y0, W // 2, y0 + 4, W // 2 - 4, y0, fill=GOLD, outline=BLACK)
-            col = (x_r - x_l) / 3.0
-            b = 4
-            for i, (key, label) in enumerate(menu["keys"]):
-                x = x_l + (i % 3) * col
-                y = y0 + 22 + (i // 3) * 26
-                kw = _text_width(key, 8, "bahn_b") + 12
-                pp = (x + b, y - 9, x + kw - b, y - 9, x + kw, y - 9 + b, x + kw, y + 9 - b, x + kw - b, y + 9,
-                      x + b, y + 9, x, y + 9 - b, x, y - 9 + b)
-                c.create_polygon(*pp, fill=GOLD, outline=BLACK)
-                c.create_text(x + kw / 2.0, y, text=key, fill=BLACK, font=(FONT_BAHN, 8, "bold"))
-                c.create_text(x + kw + 7, y, anchor="w", text=_fitted(label, 9, "seg", (col - kw - 16) * 0.92),
-                              fill=IVORY, font=(FONT_UI, 9))
-            y1 = h - 40
-            c.create_line(x_l, y1, x_r, y1, fill=LINE)
-            ys = h - 22
-            # a tiny dial: ring, window at 12 o'clock
-            c.create_oval(x_l, ys - 7, x_l + 14, ys + 7, outline=GOLD_D, width=1)
-            c.create_rectangle(x_l + 5, ys - 9, x_l + 9, ys - 3, outline=GOLD, fill=BLACK)
-            vw = _text_width(menu["version"], 8, "seg")
-            x = x_l + 24.0
-            room = x_r - vw - 16 - x
-            for i, (label, value) in enumerate(menu["status"]):
-                if i:
-                    c.create_polygon(x - 14, ys - 3, x - 11, ys, x - 14, ys + 3, x - 17, ys, fill=GOLD_D, outline="")
-                lab = label.upper()
-                lw = _text_width(lab, 8, "seg") + 6
-                need = lw + _text_width(value, 9, "seg_b")
-                if need > room:
-                    value = _fitted(value, 9, "seg_b", max(0.0, room - lw))
-                # label and value meet at a fixed gap, whatever the estimate says about the label
-                c.create_text(x + lw - 6, ys, anchor="e", text=lab, fill=GOLD_M, font=(FONT_UI, 8))
-                c.create_text(x + lw, ys, anchor="w", text=value, fill=IVORY, font=(FONT_UI, 9, "bold"))
-                step = min(need, room) + 26
-                x += step
-                room -= step
-            c.create_text(x_r, ys, anchor="e", text=menu["version"], fill=GOLD_M, font=(FONT_UI, 8))
+        def _bars(self, x, step, y, n, filled, bar, color, dim):
+            """Fill level as bars, like the features of a result."""
+            for k in range(n):
+                full = k < filled
+                self.cv.create_rectangle(x + k * step, y - 6, x + k * step + bar, y + 6,
+                                         fill=color if full else "", outline=color if full else dim)
 
-        def show_history(self, history, seconds=None, menu=None):
+        def show_menu(self, menu, seconds=None):
+            opened = not self.visible
             self._stop()
-            self.view = "history"
+            self.view = "menu"
             c = self.cv
-            entries = list(history[:5])
-            self._base(H0 + MENU_H if menu else H0)
-            cell_px = 5
-            c.create_oval(CX - 96, CY - 96, CX + 96, CY + 96, fill="#111113", outline=GOLD_D, width=1)
-            ox = CX - 13 * cell_px
-            oy = CY - 13 * cell_px
-            draw_grid(c, ox, oy, cell_px)
-            # Route on the map, oldest first; dots numbered like the list (1 = newest), unsure ones hollow
-            dots = []
-            for num, e in reversed(list(enumerate(entries, 1))):
+            right = self._page(menu["title"], GOLD, MENU_PAGE_H)
+            x = PAGE_X + 28 + _text_width("MAP ANALYZER", 11, "geo_b") + 8
+            c.create_text(x, 25, anchor="w", text=menu["version"], fill=GOLD_M, font=(FONT_UI, 8))
+            x += _text_width(menu["version"], 8) + 14
+            for label, value in menu["status"][3:4]:
+                room = right - 12 - x
+                value = _fitted(value, 8, "seg_b", room)
+                label = _fitted(label, 8, "seg", max(26.0, room - _text_width(value, 8, "seg_b") - 6))
+                c.create_text(x, 25, anchor="w", text=label, fill=GOLD_M, font=(FONT_UI, 8))
+                c.create_text(x + _text_width(label, 8) + 6, 25, anchor="w", text=value, fill=IVORY,
+                              font=(FONT_UI, 8, "bold"))
+
+            # The rows share the same height on both pages, so the window never changes size
+            pitch = MENU_ROWS_H / float(max(1, len(menu["items"])))
+            for i, it in enumerate(menu["items"]):
+                y0 = MENU_TOP + i * pitch
+                y1 = y0 + pitch - 5
+                y = (y0 + y1) / 2.0
+                on = it["selected"]
+                self._plate(PAGE_X, y0, W - PAGE_X, y1, GOLD if on else SURFACE, IVORY if on else LINE,
+                            2 if on else 1, 7)
+                if on:
+                    self._pointer_mark(PAGE_X + 13, y)
+                room = 382.0
+                if it["key"]:
+                    cap = _text_width(it["key"], 9, "bahn_b") + 14
+                    self._plate(440 - cap, y - 10, 440, y + 10, BLACK, GOLD if on else GOLD_D, 1, 4)
+                    c.create_text(440 - cap / 2.0, y, text=it["key"], fill=GOLD if on else GOLD_M,
+                                  font=(FONT_BAHN, 9, "bold"))
+                    room -= cap + 8
+                elif it["id"] == "history" and menu.get("history"):     # one bar per place, as on that page
+                    room = 262.0
+                    n = max(1, menu["history"]["max"])
+                    self._bars(336, 104.0 / n, y, n, menu["history"]["count"], 4, BLACK if on else GOLD,
+                               GOLD_D if not on else "#8a6d2c")
+                pt = size_for(it["label"], room, "seg_b", (12, 11, 10, 9))
+                c.create_text(PAGE_X + 34, y, anchor="w", text=_fitted(it["label"], pt, "seg_b", room),
+                              fill=BLACK if on else IVORY, font=(FONT_UI, pt, "bold"))
+                if it["value"]:
+                    vt = size_for(it["value"], 112, "bahn_b", (12, 11, 10, 9, 8))
+                    c.create_text(W - PAGE_X - 14, y, anchor="e", text=_fitted(it["value"], vt, "bahn_b", 112),
+                                  fill=BLACK if on else GOLD, font=(FONT_BAHN, vt, "bold"))
+
+            # The keys that have no row of their own
+            self._key_plates(menu["keys"], MENU_PAGE_H - 60)
+            c.create_line(PAGE_X, MENU_PAGE_H - 40, W - PAGE_X, MENU_PAGE_H - 40, fill=LINE)
+            self._key_plates(menu["nav"], MENU_PAGE_H - 22)
+            self._page_open(seconds, None, opened)
+
+        def _sort_symbol(self, sort, x, y, color):
+            """Rising bars, falling bars or a route through four points."""
+            c = self.cv
+            if sort == "route":
+                pts = ((-18, 6), (-6, -6), (6, 5), (18, -7))
+                c.create_line(*[v for dx, dy in pts for v in (x + dx, y + dy)], fill=color, width=2)
+                for dx, dy in pts:
+                    c.create_oval(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3, outline="", fill=color)
+                return
+            for k in range(4):
+                tall = 4 + 4 * (k if sort == "old" else 3 - k)
+                c.create_line(x - 12 + 8 * k, y + 8, x - 12 + 8 * k, y + 8 - tall, fill=color, width=5)
+
+        def _controls(self, hist):
+            """Right of the map: fill level, length and the two actions."""
+            c = self.cv
+            x0, x1 = IX0, IX1
+            text = tr("hist_count", n=hist["count"], max=hist["max"])
+            pt = size_for(text, x1 - x0, "seg_b", (11, 10, 9, 8))
+            c.create_text(x0, 62, anchor="w", text=_fitted(text, pt, "seg_b", x1 - x0), fill=IVORY,
+                          font=(FONT_UI, pt, "bold"))
+            n = max(1, hist["max"])
+            step = (x1 - x0 + 4.0) / n
+            self._bars(x0, step, 83, n, hist["count"], step - 4, GOLD, GOLD_D)
+            if hist["length"] is not None:
+                text = tr("hist_length", d=int(round(hist["length"])))
+                pt = size_for(text, x1 - x0, "bahn_b", (14, 13, 12, 11, 10))
+                c.create_text(x0, 109, anchor="w", text=_fitted(text, pt, "bahn_b", x1 - x0), fill=GOLD,
+                              font=(FONT_BAHN, pt, "bold"))
+            else:
+                c.create_line(x0, 109, x0 + 24, 109, fill=GOLD_D)
+            for act in hist["actions"]:
+                if act["id"] == "sort":
+                    self._sort_plate(act, hist)
+                else:
+                    self._clear_plate(act)
+
+        def _sort_plate(self, act, hist):
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, SORT_Y0, SORT_Y1
+            on = act["selected"]
+            self._plate(x0, y0, x1, y1, SURFACE, GOLD if on else LINE, 2 if on else 1, 8)
+            self._plate(x0, y0, x1, y0 + 30, GOLD if on else BLACK, IVORY if on else LINE, 2 if on else 1, 7)
+            if on:
+                self._pointer_mark(x0 + 11, y0 + 15)
+            pt = size_for(act["label"], x1 - x0 - 44, "seg_b", (11, 10, 9))
+            c.create_text(x0 + 30, y0 + 15, anchor="w", text=_fitted(act["label"], pt, "seg_b", x1 - x0 - 44),
+                          fill=BLACK if on else IVORY, font=(FONT_UI, pt, "bold"))
+            value = act["value"] or hist["sort_label"]
+            room = x1 - x0 - 24
+            pt = size_for(value, room, "bahn_b", (14, 13, 12, 11, 10, 9))
+            c.create_text(x0 + 12, y0 + 54, anchor="w", text=_fitted(value, pt, "bahn_b", room), fill=GOLD,
+                          font=(FONT_BAHN, pt, "bold"))
+            for k, sort in enumerate(("old", "new", "route")):
+                tx = x0 + 10 + k * 65
+                active = sort == hist["sort"]
+                self._plate(tx, y1 - 43, tx + 60, y1 - 11, GOLD if active else BLACK, GOLD if active else LINE, 1, 6)
+                self._sort_symbol(sort, tx + 30, y1 - 27, BLACK if active else GOLD_M)
+
+        def _clear_plate(self, act):
+            """At rest a quiet plate; the first question is amber, the second red under a row of pointers."""
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, CLEAR_Y0, CLEAR_Y1
+            ask, on = act["confirm"], act["selected"]
+            mid = (x0 + x1) / 2.0
+            if not ask:
+                self._plate(x0, y0, x1, y1, GOLD if on else SURFACE, IVORY if on else LINE, 2 if on else 1, 8)
+                if on:
+                    self._pointer_mark(x0 + 11, (y0 + y1) / 2.0)
+                pt, lines = fit_lines(act["label"], x1 - x0 - 44, (11, 10, 9, 8))
+                for k, line in enumerate(lines):
+                    y = (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 19
+                    c.create_text(x0 + 30, y, anchor="w", text=line, fill=BLACK if on else IVORY,
+                                  font=(FONT_UI, pt, "bold"))
+                return
+            fill, ink = (AMBER_TONE, BLACK) if ask == 1 else (RED_PLATE, IVORY)
+            self._plate(x0, y0, x1, y1, fill, IVORY, 2, 8)
+            if ask == 2:
+                for k in range(11):
+                    x = mid + (k - 5) * 16
+                    c.create_polygon(x - 5, y0 + 5, x + 5, y0 + 5, x, y0 + 13, fill=ink, outline="")
+            pt, lines = fit_lines(act["label"], x1 - x0 - 18, (11, 10, 9, 8))
+            cut = act["label"].find("? ") + 1           # break after the question mark if both halves fit
+            if cut:
+                halves = [act["label"][:cut], act["label"][cut + 1:]]
+                fits = [p for p in (11, 10, 9, 8) if all(_text_width(t, p, "seg_b") <= x1 - x0 - 18 for t in halves)]
+                if fits and fits[0] >= pt:
+                    pt, lines = fits[0], halves
+            for k, line in enumerate(lines):
+                y = y0 + (32 if ask == 1 else 37) + (k - (len(lines) - 1) / 2.0) * 18
+                c.create_text(mid, y, text=line, fill=ink, font=(FONT_UI, pt, "bold"))
+            # three presses, the ones already made are filled
+            for k in range(3):
+                x = mid + (k - 1) * 40
+                self._plate(x - 16, y1 - 17, x + 16, y1 - 8, ink if k < ask else fill, ink, 1, 3)
+
+        def _rulers(self, cell):
+            """The two rings of the dial, unrolled: letters above the map, numbers left of it. The window with
+            the red pointer frames the letter and the number of the first island. Returns the tags."""
+            c = self.cv
+            x1, y1 = PX + PG, PY + PG
+            c.create_rectangle(PX, PY - 20, x1, PY - 3, fill="#19181b", outline=GOLD_D)
+            c.create_rectangle(PX - 26, PY - 2, PX - 3, y1 + 4, fill="#17161a", outline=GOLD_D)
+            for k in range(26):
+                m = k * PC + PC / 2.0
+                long = k % 5 == 0
+                if not long:
+                    c.create_line(PX + m, PY - 8, PX + m, PY - 4, fill=GOLD_D)
+                    c.create_line(PX - 8, PY + m, PX - 4, PY + m, fill=GOLD_D)
+                    continue
+                if not cell or abs(k - cell[0]) > 1:
+                    c.create_text(PX + m, PY - 12, text=chr(65 + k), fill=GOLD, font=(FONT_BAHN, 8, "bold"))
+                if not cell or abs(k - cell[1]) > 1:
+                    c.create_text(PX - 15, PY + m, text=str(k + 1), fill=IVORY, font=(FONT_BAHN, 8))
+            if not cell:
+                return
+            x, y = PX + cell[0] * PC + PC / 2.0, PY + cell[1] * PC + PC / 2.0
+            for tag, box, text, color in (("win_out", (x - 10, PY - 22, x + 10, PY - 1), chr(65 + cell[0]), GOLD),
+                                          ("win_in", (PX - 29, y - 9, PX - 1, y + 9), str(cell[1] + 1), IVORY)):
+                c.create_rectangle(*box, fill=BLACK, outline=GOLD, width=2, tags=tag)
+                c.create_text((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0, text=text, fill=color,
+                              font=(FONT_BAHN, 9, "bold"), tags=tag)
+            c.create_polygon(x - 5, PY - 28, x + 5, PY - 28, x, PY - 21, fill=POINTER_RED, outline=BLACK, tags="win_out")
+            c.create_polygon(PX - 35, y - 5, PX - 35, y + 5, PX - 28, y, fill=POINTER_RED, outline=BLACK, tags="win_in")
+
+        def _route(self, entries):
+            """Map with the route in list order. Returns its points."""
+            c = self.cv
+            draw_grid(c, PX, PY, PC)
+            self.map_box = (PX, PY, PX + PG, PY + PG)
+            spots = []
+            for i, e in enumerate(entries):
                 z = _cell(e.get("grid", ""))
                 if z:
-                    dots.append((ox + z[0] * cell_px + cell_px / 2.0, oy + z[1] * cell_px + cell_px / 2.0,
-                                   e.get("sure", True), num))
-            for (x0, y0, _, _), (x1, y1, _, _) in zip(dots, dots[1:]):
-                c.create_line(x0, y0, x1, y1, fill=GOLD_D, width=2)
-            taken = []
-            num_labels = {}                     # cell -> (text item, text): several entries on one cell share a label
-            for k, (x, y, certain, num) in enumerate(dots):
-                newest = num == 1
-                if newest:
-                    c.create_oval(x - 6, y - 6, x + 6, y + 6, outline=POINTER_RED, width=2)
-                if certain:
-                    c.create_oval(x - 3, y - 3, x + 3, y + 3, fill=GOLD, outline=BLACK)
-                else:
-                    c.create_oval(x - 3, y - 3, x + 3, y + 3, fill=BLACK, outline=AMBER_TONE, width=2)
-                # Number next to the dot: top right, otherwise top left, bottom right, bottom left
-                if (x, y) in num_labels:
-                    obj, txt = num_labels[(x, y)]
-                    txt = str(num) + "," + txt
-                    c.itemconfig(obj, text=txt)
-                    num_labels[(x, y)] = (obj, txt)
-                    continue
-                candidates = [(x + dx, y + dy) for dx, dy in ((10, -8), (-10, -8), (10, 8), (-10, 8))]
-                inside_ = [(u, v) for u, v in candidates
-                          if ox + 4 < u < ox + 26 * cell_px - 4 and oy + 4 < v < oy + 26 * cell_px - 4]
-                free_ = [(u, v) for u, v in inside_ if all(abs(u - a) > 12 or abs(v - b_) > 12 for a, b_ in taken)]
-                bx, by = (free_ or inside_ or candidates)[0]
-                bx = min(max(bx, ox + 5), ox + 26 * cell_px - 5)
-                by = min(max(by, oy + 6), oy + 26 * cell_px - 6)
-                taken.append((bx, by))
-                obj = c.create_text(bx, by, text=str(num), fill=IVORY if certain else AMBER_TONE,
-                                    font=(FONT_BAHN, 9, "bold"))
-                num_labels[(x, y)] = (obj, str(num))
-            dial = self._dial()
-            # the list on the right, each row with a small number plate
-            if entries:
-                c.create_text(TX, 22, anchor="w", text=_spaced(tr("history_sub", n=len(entries)), 26), fill=GOLD,
-                              font=(FONT_UI, 8), width=W - TX - 20)
-            else:
-                free = (W - 20 - TX) * 0.88
-                head, lines = _wrap(tr("no_scan_yet"), 16, "geo_b", free)
-                head = "\n".join(_fitted(z, 16, "geo_b", free) for z in head.split("\n"))
-                c.create_text(TX, 150, anchor="sw", text=head, fill=AMBER_TONE, font=(FONT_GEORGIA, 16, "bold"))
-                c.create_line(TX, 162, TX + 60, 162, fill=GOLD_D, width=1)
-                c.create_text(TX, 174, anchor="nw", text=tr("no_scan_sub"), fill=IVORY, font=(FONT_UI, 10),
-                              width=W - TX - 40)
-            for i, e in enumerate(entries):
-                y = 44 + i * 58
-                certain = e.get("sure", True)
-                acc = GOLD if certain else AMBER_TONE
-                if i == 0:
-                    c.create_line(TX, y + 50, W - 20, y + 50, fill=GOLD_D)
-                else:
-                    c.create_line(TX, y + 50, W - 20, y + 50, fill=LINE)
-                b = 4
-                px0, py0, px1, py1 = TX, y + 6, TX + 20, y + 26
-                pp = (px0 + b, py0, px1 - b, py0, px1, py0 + b, px1, py1 - b, px1 - b, py1, px0 + b, py1,
-                      px0, py1 - b, px0, py0 + b)
-                if certain:
-                    c.create_polygon(*pp, fill=acc, outline=IVORY if i == 0 else BLACK)
-                else:
-                    c.create_polygon(*pp, fill=acc, outline=IVORY if i == 0 else BLACK, dash=(3, 2))
-                c.create_text((px0 + px1) / 2.0, (py0 + py1) / 2.0, text=str(i + 1), fill=BLACK,
-                              font=(FONT_BAHN, 9, "bold"))
-                label = e.get("name", "") + ("" if certain else " ?")
-                coord_txt = e.get("grid", "") + ("" if certain else " ?")
-                room = (W - 20 - _text_width(coord_txt, 13, "bahn_b") - 8) - (TX + 30)
-                c.create_text(TX + 30, y + 13, anchor="w", text=_fitted(label, 10, "seg_b", room * 0.88),
-                              fill=IVORY, font=(FONT_UI, 10, "bold"))
-                c.create_text(TX + 30, y + 34, anchor="w", text=_short(e.get("region", ""), 20), fill=GOLD_M,
-                              font=(FONT_UI, 8))
-                c.create_text(W - 20, y + 13, anchor="e", text=e.get("grid", "") + ("" if certain else " ?"),
-                              fill=acc, font=(FONT_BAHN, 13, "bold"))
-                c.create_text(W - 20, y + 34, anchor="e", text=e.get("time", ""), fill=GOLD_M,
-                              font=(FONT_UI, 8))
-            if menu:
-                self._menu_panel(menu, H0 + MENU_H)
-            else:
-                c.create_text(W // 2, FOOTER_Y, text=tr("history_footer"), fill=GOLD_M, font=(FONT_UI, 8),
-                              width=W - 40)
-            angle_out0, angle_in0 = self.angle_out, self.angle_in
-            # a quarter turn, counter-rotating, stops at 600 ms; ends on a detent
-            turn_out = round((angle_out0 + 90.0) / STEP) * STEP - angle_out0
-            turn_in = round((angle_in0 - 90.0) / STEP) * STEP - angle_in0
+                    spots.append((PX + z[0] * PC + PC / 2.0, PY + z[1] * PC + PC / 2.0, i, e.get("sure", True), z))
+            self._rulers(spots[0][4] if spots else None)
+            pts = [s[:2] for s in spots]
+            if not pts:
+                return pts
+            last = len(pts) - 1
 
-            def frame(t):
-                p = _smooth(t / 600.0)
-                self._turn(dial, angle_out0 + turn_out * p, angle_in0 + turn_in * p)
-                return t < 600
-            self._show(seconds)
-            self.chain.start(16, frame)
-            self._play("open")
+            def tone(i):
+                return _mix(GOLD, GOLD_D, 0.8 * i / float(max(1, last)))
+            # thin hairs from the two windows to the first island
+            c.create_line(pts[0][0], PY + 1, pts[0][0], pts[0][1], fill="#4a4130")
+            c.create_line(PX + 1, pts[0][1], pts[0][0], pts[0][1], fill="#4a4130")
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                c.create_line(p[0], p[1], q[0], q[1], fill=tone(i), width=3 if i * 4 < last else 2)
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < 30:
+                    continue
+                ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+                ax, ay = p[0] + ux * (d * 0.5 + 4), p[1] + uy * (d * 0.5 + 4)
+                c.create_polygon(ax, ay, ax - 10 * ux - 5 * uy, ay - 10 * uy + 5 * ux, ax - 10 * ux + 5 * uy,
+                                 ay - 10 * uy - 5 * ux, fill=tone(i), outline="")
+            ends = [i in (0, last) for i in range(len(pts))]
+            labels = [str(s[2] + 1) for s in spots]
+            fonts = [12 if e else 10 for e in ends]
+            sizes = [(_text_width(t, f, "bahn_b") + 4, 19 if f == 12 else 16) for t, f in zip(labels, fonts)]
+            radii = [8 if e else 4 for e in ends]
+            where = _place_numbers(pts, sizes, radii, self.map_box)
+            for (px, py), (x, y), r, (w, hh) in zip(pts, where, radii, sizes):
+                if math.hypot(x - px, y - py) > r + max(w, hh) / 2.0 + 6:
+                    c.create_line(px, py, x, y, fill=GOLD_M)
+            for (x, y), (w, hh) in zip(where, sizes):
+                c.create_rectangle(x - w / 2.0, y - hh / 2.0, x + w / 2.0, y + hh / 2.0, outline="", fill=SURFACE)
+            for i, (x, y) in enumerate(pts):
+                if i == 0:                              # start: gold in the red ring, as in a result
+                    c.create_oval(x - 8, y - 8, x + 8, y + 8, outline=POINTER_RED, width=2, fill=SURFACE)
+                elif i == last:                         # end: an ivory diamond
+                    c.create_polygon(x, y - 8, x + 8, y, x, y + 8, x - 8, y, outline=IVORY, width=2, fill=SURFACE)
+                r = 3 if i == last and last else 4
+                if spots[i][3]:
+                    c.create_oval(x - r, y - r, x + r, y + r, outline="", fill=IVORY if i == last and last else tone(i))
+                else:
+                    c.create_oval(x - r, y - r, x + r, y + r, outline=AMBER_TONE, width=2, fill=BLACK)
+            for (x, y), t, f in zip(where, labels, fonts):
+                c.create_text(x, y, text=t, fill=IVORY, font=(FONT_BAHN, f, "bold"))
+            return pts
+
+        def _half_dial(self, x, y, r):
+            """Upper half of the dial rising behind a short list."""
+            c = self.cv
+            for k, color in ((r, GOLD_D), (r - 24, LINE), (r - 31, LINE)):
+                c.create_arc(x - k, y - k, x + k, y + k, start=0, extent=180, style="arc", outline=color)
+            for k in range(53):
+                th = -90 + k * 180 / 52.0
+                a, b = _pol(x, y, r - 30, th), _pol(x, y, r - 25, th)
+                c.create_line(a[0], a[1], b[0], b[1], fill="#4a4130")
+            side = 6 if r > 100 else 3                  # letters on each side of the window
+            for k in range(-side, side + 1):
+                th = k * 84.0 / side
+                px, py = _pol(x, y, r - 12, th)
+                c.create_text(px, py, text=chr(65 + k % 26), fill=GOLD_D, font=(FONT_BAHN, 9, "bold"),
+                              angle=round(-th % 360.0, 1))
+            c.create_line(x - r, y, x + r, y, fill=LINE)
+            # window of 14 degrees at 12 o'clock and the red pointer above it
+            pts = [v for d, th in ((r - 1, -7), (r - 1, 7), (r - 24, 7), (r - 24, -7)) for v in _pol(x, y, d, th)]
+            c.create_polygon(*pts, fill="", outline=GOLD, width=2)
+            c.create_polygon(x - 6, y - r - 10, x + 6, y - r - 10, x, y - r - 1, fill=POINTER_RED, outline=BLACK)
+
+        def _roll(self, entries, empty):
+            """Two even columns of up to five islands: name, then square, region and time."""
+            c = self.cv
+            n = len(entries)
+            rows = (n + 1) // 2
+            free = LH - rows * LOG_ROW
+            if not n:
+                head, sub = empty
+                pt = size_for(head, W - 90, "geo_b", (19, 18, 17, 16, 15, 14, 13))
+                c.create_text(W / 2, LY + 30, text=_fitted(head, pt, "geo_b", W - 90), fill=IVORY,
+                              font=(FONT_GEORGIA, pt, "bold"))
+                sp = size_for(sub, W - 60, "seg", (10, 9, 8))
+                c.create_text(W / 2, LY + 62, text=_fitted(sub, sp, "seg", W - 60), fill=GOLD, font=(FONT_UI, sp))
+                free = 128
+            if free >= 80:
+                self._half_dial(W / 2, LY + LH - 1, min(150, free - 20))
+            for i, e in enumerate(entries):
+                x = PAGE_X + (LOG_W + 16) * (i // rows)
+                top = LY + (i % rows) * LOG_ROW
+                y = top + LOG_ROW / 2.0
+                if i % rows == 0:
+                    c.create_line(x, top, x + LOG_W, top, fill=GOLD_D)
+                c.create_line(x, top + LOG_ROW, x + LOG_W, top + LOG_ROW,
+                              fill=GOLD_D if i % rows == rows - 1 or i == n - 1 else LINE)
+                sure = e.get("sure", True)
+                end = i == n - 1 and n > 1
+                fill, edge, num = (GOLD, POINTER_RED, BLACK) if i == 0 else (BLACK, IVORY, IVORY) if end\
+                    else (SURFACE, GOLD_D, GOLD)
+                self._plate(x, y - 11, x + 24, y + 11, fill, edge, 2 if i == 0 or end else 1, 5)
+                c.create_text(x + 12, y, text=str(i + 1), fill=num, font=(FONT_BAHN, 10, "bold"))
+                room = LOG_W - 34.0
+                pt = size_for(e["name"], room, "seg_b", (12, 11, 10, 9))
+                c.create_text(x + 34, y - 10, anchor="w", text=_fitted(e["name"], pt, "seg_b", room), fill=IVORY,
+                              font=(FONT_UI, pt, "bold"))
+                grid = e.get("grid", "") + ("" if sure else " ?")
+                gw = _text_width(grid, 11, "bahn_b")
+                c.create_text(x + 34, y + 11, anchor="w", text=grid, fill=GOLD if sure else AMBER_TONE,
+                              font=(FONT_BAHN, 11, "bold"))
+                tw = _text_width(e.get("time", ""), 9)
+                c.create_text(x + 34 + gw + 8, y + 11, anchor="w",
+                              text=_fitted(e.get("region", ""), 9, "seg", room - gw - 8 - tw - 8), fill=GOLD_M,
+                              font=(FONT_UI, 9))
+                c.create_text(x + LOG_W, y + 11, anchor="e", text=e.get("time", ""), fill=GOLD_M, font=(FONT_UI, 9))
+
+        def show_history(self, entries, seconds=None, menu=None):
+            entries = list(entries)[:sma.HISTORY_MAX]
+            hist = (menu or {}).get("history") or {
+                "count": len(entries), "max": sma.HISTORY_MAX, "sort": None, "sort_label": "", "length": None,
+                "actions": [], "empty": (tr("hist_empty"), tr("hist_empty_sub"))}
+            key = (hist["sort"], tuple(e.get("grid", "") for e in entries))
+            opened = not self.visible
+            # moving between the two actions redraws the page without the entrance
+            entering = opened or self.view != "history" or key != self.route_key
+            self._stop()
+            self.view = "history"
+            self.route_key = key
+            c = self.cv
+            ask = max([a["confirm"] for a in hist["actions"]] or [0])
+            self._page(tr("hist_title"), (GOLD, AMBER_TONE, RED_TEXT)[ask], HIST_PAGE_H)
+            pts = self._route(entries)
+            self._controls(hist)
+            self._roll(entries, hist["empty"])
+            if menu:
+                c.create_line(PAGE_X, HIST_PAGE_H - 40, W - PAGE_X, HIST_PAGE_H - 40, fill=LINE)
+                self._key_plates(menu["nav"], HIST_PAGE_H - 22)
+
+            # Entrance: the two windows slide along their rulers and snap onto the first island (outer 220 ms,
+            # inner 300 ms, as the rings do), then the red ring contracts; the picture is complete without it
+            frame = None
+            if entering and pts:
+                x, y = pts[0]
+                mid = PG / 2.0
+                way = {"win_out": (PX + mid - x if abs(PX + mid - x) > 30 else 60.0, 220.0),
+                       "win_in": (PY + mid - y if abs(PY + mid - y) > 30 else 60.0, 300.0)}
+                off = {tag: 0.0 for tag in way}
+                ring = c.create_oval(x - 8, y - 8, x + 8, y + 8, outline=POINTER_RED, width=2, state="hidden")
+
+                def frame(t):
+                    for tag, (d, end) in way.items():
+                        q = 1.0 - _ease_out(t / (end - 60.0))
+                        # past the cell by 4 px, then a settle of 60 ms
+                        want = d * q - math.copysign(4.0, d) * math.sin(math.pi * max(0.0, min(1.0, (t - end + 60) / 60.0)))
+                        want = 0.0 if t >= end else want
+                        if want != off[tag]:
+                            m = want - off[tag]
+                            c.move(tag, m if tag == "win_out" else 0, 0 if tag == "win_out" else m)
+                            off[tag] = want
+                    if 300 <= t < 400:
+                        r = 18 - 10 * _ease_out((t - 300) / 100.0)
+                        c.coords(ring, x - r, y - r, x + r, y + r)
+                        c.itemconfig(ring, state="normal")
+                    elif t >= 400:
+                        c.itemconfig(ring, state="hidden")
+                    return t < 400
+            self._page_open(seconds, frame, opened)
 
     # ------------------------------------------------------------------------
     # Intro

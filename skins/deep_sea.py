@@ -12,7 +12,7 @@ Implementation notes:
   that drops to zero at least 3 px before the window edge.
 - After 1200 ms everything stands still (particles stop, no breathing marker). Particles
   avoid blocked areas around every text (estimated box plus 6 px), the map, the island image
-  and the recent-scans strip.
+  and the capsules of the pages.
 - At most 15 newly computed images above 10 000 px per second: island image in six stages,
   rings one stage every 86 ms (seven), caustics and glow once per session.
 - Animation only through the frame chain; every show_* method and hide() start with stop().
@@ -25,6 +25,7 @@ import numpy as np
 
 from .sound import SoundBase, echo, envelope, glide, lowpass, mix, normalize, sine
 from .frames import FrameChain
+from .sonar import _place_numbers, _wrap
 
 NAME = "deep_sea"
 TITLE = "Deep Sea"
@@ -42,9 +43,23 @@ BRIGHT = "#f4fffa"                  # head of the glowing bar, light dots
 ERROR_RED = "#ff6b7a"
 KEY = "#ff00fe"
 
-W, H0, HS = 580, 380, 446
-H_HIST = 380                        # history (F10)
-MENU_H = 76                         # F10 menu: the history window grows at the bottom by this much
+DARK = "#021015"                    # text on a glowing capsule
+LINE = "#14404a"                    # outline of a quiet capsule
+SEPARATOR = "#103038"
+
+W, H0 = 580, 380
+BAR_H = 45                          # bar with the navigation keys at the bottom of both pages
+MENU_PAGE_H = 370                   # menu and "Move overlay", whatever the number of rows
+MENU_TOP, MENU_ROWS_H = 56, 232     # first row, height shared by all rows
+HIST_PAGE_H = 644                   # history page, the same for every number of islands
+MX, MY, MC = 24, 52, 11             # its map: left, top, size of a cell
+MG = MC * 26
+IX0, IX1 = 346, 556                 # fill level, length and the two actions: left and right edge
+SORT_Y0, SORT_Y1 = 134, 248
+CLEAR_Y0, CLEAR_Y1 = 258, 338
+LY, LOG_ROW, LOG_ROWS = 368, 45, 5  # logbook: top, pitch, rows per column
+PARTICLES_MS = 1150                 # the particles of a page come to rest
+ROUTE_MS = 600                      # the route is drawn, whatever the number of islands
 SW, SH = 760, 420                   # intro
 RADIUS = 18
 COORD_X, COORD_Y = 104, 116         # center of the light pool behind the coordinate
@@ -57,10 +72,11 @@ F_LABEL = ("Segoe UI", 8)
 F_LABEL_B = ("Segoe UI", 8, "bold")
 F_VALUE = ("Segoe UI", 10, "bold")
 F_VALUE9 = ("Segoe UI", 9, "bold")
+F_SMALL = ("Segoe UI", 9)
+F_KEY = ("Consolas", 9, "bold")
 F_SCAN = ("Bahnschrift", 14)
 F_HEAD = ("Bahnschrift", 16, "bold")
 F_TEXT = ("Segoe UI", 10)
-F_NUM = ("Segoe UI", 8, "bold")
 F_TITLE = ("Bahnschrift", 32, "bold")
 
 # Map in the result: 26 x 8 px, bottom edge of the values at y=340
@@ -215,28 +231,6 @@ def _rounded(x0, y0, x1, y1, r, n=5):
     return pts
 
 
-def _partial(pts, u, n):
-    """Polyline up to fraction u of its length, always n points (coords needs the same count)."""
-    if len(pts) == 1:
-        return [c for p in [pts[0]] * n for c in p]
-    seg = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)]
-    target = u * sum(seg)
-    out = [pts[0]]
-    s = 0.0
-    tip = pts[-1]
-    for i, l in enumerate(seg):
-        if s + l >= target:
-            k = (target - s) / l if l else 0.0
-            tip = (pts[i][0] + (pts[i + 1][0] - pts[i][0]) * k, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * k)
-            break
-        out.append(pts[i + 1])
-        s += l
-    out.append(tip)
-    while len(out) < n:
-        out.append(out[-1])
-    return [c for p in out[:n] for c in p]
-
-
 def _text_box(x, y, text, font, anchor="center", width=None):
     """Roughly estimated box of a text (without measuring it): used for the particle no-go areas."""
     size = font[1] if font[1] > 0 else -font[1] * 0.75
@@ -265,21 +259,47 @@ def _text_box(x, y, text, font, anchor="center", width=None):
 
 
 def _width(text, font):
-    """Rough width of a short Segoe UI 8 pt line in px (bold slightly wider), never measured."""
+    """Rough width of a short line in px, on the wide side, never measured."""
     size = font[1] if font[1] > 0 else -font[1] * 0.75
-    bold = len(font) > 2 and "bold" in font[2]
-    return sum((0.30 if ch == " " else (0.66 if bold else 0.60)) for ch in text) * size * 1.333
+    if font[0] == "Consolas":
+        return len(text) * 0.6 * size * 1.333
+    em = 0.0
+    for ch in text:
+        if ch in " .,:;'!|iljIft()-\u00b7":
+            em += 0.34
+        elif ch in "MWmw@\u0416\u0428\u0429\u042e\u041c\u0424\u042b\u0436\u0448\u0449\u044e\u043c\u0444\u044b\u03c9":
+            em += 0.88
+        elif ch.isupper():
+            em += 0.70
+        else:
+            em += 0.58
+    return em * size * 1.333 * (1.04 if "bold" in font[2:] else 1.0)
 
 
 def _fit(text, room, font):
-    """Shortens text with a trailing dot until it fits into room px (10 % reserve)."""
-    limit = room * 0.90
-    if _width(text, font) <= limit:
+    """Shortens text with an ellipsis until it fits into room px."""
+    if _width(text, font) <= room:
         return text
     n = len(text)
-    while n > 3 and _width(text[:n - 1] + ".", font) > limit:
+    while n > 3 and _width(text[:n - 1] + "\u2026", font) > room:
         n -= 1
-    return text[:n - 1].rstrip() + "."
+    return text[:n - 1].rstrip() + "\u2026"
+
+
+def _largest(text, room, family, sizes, bold=True):
+    """The largest font in which text fits into room, otherwise the smallest."""
+    fonts = [(family, p, "bold") if bold else (family, p) for p in sizes]
+    return next((f for f in fonts if _width(text, f) <= room), fonts[-1])
+
+
+def _lines(text, room, family, sizes):
+    """The largest font in which text fits into two lines: (font, lines), shortened only at the smallest."""
+    for p in sizes:
+        font = (family, p, "bold")
+        out = _wrap(text, room, lambda t: _width(t, font), 2)
+        if out:
+            return font, out
+    return font, [_fit(text, room, font)]
 
 
 class _Mask:
@@ -476,6 +496,8 @@ def setup(sma):
             self.cv.pack()
             self.chain = FrameChain(r)
             self.cache = {}             # immutable light images, computed once
+            self.route_key = None       # what the history page showed last
+            self.route_light = None     # the light along its route
             self.images = {}            # keep references to the images on screen, or Tk shows nothing
             r.withdraw()
             r.update_idletasks()
@@ -841,7 +863,7 @@ def setup(sma):
             return stage
 
         # --- Result ----------------------------------------------------------
-        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None):
+        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None, note=None):
             single = self.view != "scanning"     # single-screen variant: no scan before it
             self._stop()
             c = self.cv
@@ -849,9 +871,7 @@ def setup(sma):
             inl, name = res[0]
             second = res[1] if len(res) > 1 else (0, "-")
             grid, region = sma.INFO.get(name, ("?", "?"))
-            recent = list(history or [])[:5]
-            has_recent = len(recent) > 1
-            h = HS if has_recent else H0
+            h = H0
             self.view = "result"
             dim = not sure
             self._background(h, dim=dim, n_particles=20 if sure else 40, seed=11 if sure else 13)
@@ -899,9 +919,16 @@ def setup(sma):
             c.create_image(COORD_X - 150, COORD_Y - 60, anchor="nw", image=self.images["koord"], tags=("licht",))
             f_name = F_NAME if len(name) <= 14 else (F_NAME_M if len(name) <= 20 else F_NAME_L)
             self._text(24, 60, short(name, 24), f_name, TEXT, anchor="w")
-            self._text(24, 116, coord_text, F_COORD, TEXT if sure else DIM, anchor="w")
-            self._text(24, 166, tr("region"), F_LABEL, MUTED, anchor="w")
-            self._text(24, 189, short(region, 26), F_VALUE, TEXT, anchor="w")
+            lift = 1 if note else 0             # history full: the left column moves up for the note
+            self._text(24, 116 - 4 * lift, coord_text, F_COORD, TEXT if sure else DIM, anchor="w")
+            self._text(24, 166 - 12 * lift, tr("region"), F_LABEL, MUTED, anchor="w")
+            self._text(24, 189 - 16 * lift, short(region, 26), F_VALUE, TEXT, anchor="w")
+            if note:
+                font = _largest(note, 256, "Segoe UI", (9, 8))
+                text = _fit(note, 256, font)
+                x1 = 24 + _width(text, font) + 20
+                self._capsule(24, 190, x1, 213, 10, DIM, DIM)
+                self._text((24 + x1) / 2.0, 201, text, font, DARK)
 
             # island image bottom left in a frame with rounded corners, bottom edge y=340
             ix, iy = 24, 222
@@ -928,42 +955,6 @@ def setup(sma):
             self._text(fx, 312, tr("frames"), F_LABEL, MUTED, anchor="w")
             self._text(fx, 332, str(frames), F_VALUE, TEXT, anchor="w")
 
-            # strip of the most recent scans
-            capsules = []
-            if has_recent:
-                cap_w, cap_y, cap_h = 100, 352, 62
-                self._block(24, cap_y, 24 + 5 * cap_w + 32, cap_y + cap_h + 10)
-                for i, e in enumerate(recent):
-                    x0 = 24 + i * (cap_w + 8)
-                    newest = i == 0
-                    e_sure = bool(e.get("sure", True))
-                    tag = "k%d" % i
-                    fl = BRIGHT if newest else _mix(MUTED, PANEL, 0.4)
-                    if not e_sure:
-                        fl = DIM if newest else _mix(DIM, PANEL, 0.35)
-                    target = {"poly": ("#07323a" if newest else PANEL, fl),
-                            "punkt": GLOW if e_sure else DIM,
-                            "koord": (TEXT if e_sure else DIM), "zeit": MUTED, "name": TEXT}
-                    ids = {}
-                    ids["poly"] = c.create_polygon(*_rounded(x0, cap_y, x0 + cap_w, cap_y + cap_h, 8), fill=PANEL,
-                                                   outline=PANEL, width=1, tags=(tag,), state="hidden")
-                    if e_sure:
-                        ids["punkt"] = c.create_oval(x0 + 8, cap_y + 10, x0 + 14, cap_y + 16, fill=PANEL, outline="",
-                                                     tags=(tag,), state="hidden")
-                    else:
-                        ids["punkt"] = c.create_oval(x0 + 8, cap_y + 10, x0 + 14, cap_y + 16, outline=PANEL, width=1,
-                                                     tags=(tag,), state="hidden")
-                    ids["koord"] = c.create_text(x0 + 20, cap_y + 13, anchor="w",
-                                                 text=e.get("grid", "?") + ("" if e_sure else "?"),
-                                                 fill=PANEL, font=F_VALUE, tags=(tag,), state="hidden")
-                    ids["zeit"] = c.create_text(x0 + cap_w - 8, cap_y + 13, anchor="e", text=e.get("time", ""),
-                                                fill=PANEL, font=F_LABEL, tags=(tag,), state="hidden")
-                    ids["name"] = c.create_text(x0 + 9, cap_y + 28, anchor="nw",
-                                                text=short(e.get("name", "?"), 13) + "\n" + short(e.get("region", ""), 13),
-                                                fill=PANEL, font=F_LABEL, tags=(tag,), state="hidden")
-                    c.move(tag, 0, 10)
-                    capsules.append({"tag": tag, "ids": ids, "ziel": target, "es": e_sure, "dy": 10, "stufe": -1})
-
             self._text(24, h - FOOTER, tr("footer"), F_LABEL, MUTED, anchor="w", width=W - 48 - 90)
             if ms is not None:
                 self._text(W - 24, h - FOOTER, "%d ms" % ms, F_LABEL, MUTED, anchor="e")
@@ -971,18 +962,6 @@ def setup(sma):
             mx0, my0 = int(round(mx - 24)), int(round(my - 24))
             caustic_data = {}
             phase = {"insel": 0, "kopf": None, "ring": None}
-
-            def capsule_color(k, s):
-                f = (s + 1) / 4.0
-                ids = k["ids"]
-                z_ = k["ziel"]
-                c.itemconfig(ids["poly"], fill=_mix(PANEL, z_["poly"][0], f), outline=_mix(PANEL, z_["poly"][1], f))
-                if k["es"]:
-                    c.itemconfig(ids["punkt"], fill=_mix(PANEL, z_["punkt"], f))
-                else:
-                    c.itemconfig(ids["punkt"], outline=_mix(PANEL, z_["punkt"], f))
-                for n in ("koord", "zeit", "name"):
-                    c.itemconfig(ids[n], fill=_mix(PANEL, z_[n], f))
 
             def frame(t_real):
                 t = t_real / stretch                # unstretched animation time
@@ -1034,21 +1013,6 @@ def setup(sma):
                             c.itemconfig(bar_head, state="hidden")
                         else:
                             c.itemconfig(bar_head, state="normal", fill=_mix(BRIGHT, light, stage_k / 4.0))
-                # strip: one capsule every 50 ms, rising 10 px, four brightness stages
-                for i, kp in enumerate(capsules):
-                    if t < i * 50:
-                        continue
-                    q = _progress(t, i * 50, i * 50 + 160)
-                    if kp["stufe"] < 0:
-                        c.itemconfig(kp["tag"], state="normal")
-                    dy = int(round(10 * (1.0 - _ease_out(q))))
-                    if dy != kp["dy"]:
-                        c.move(kp["tag"], 0, dy - kp["dy"])
-                        kp["dy"] = dy
-                    s = min(3, int(q * 4))
-                    if s != kp["stufe"]:
-                        kp["stufe"] = s
-                        capsule_color(kp, s)
                 return t < 850
 
             c.tag_raise("text")                 # rings and glow lie below every text
@@ -1057,157 +1021,400 @@ def setup(sma):
             self._show(seconds)
             self._play("sure" if sure else "unsure")
 
-        # --- History (F10) ---------------------------------------------------
-        def _menu_panel(self, menu, h):
-            """F10 menu: glowing key capsules in two rows of three, below them the status line and the version."""
+        # --- Pages: menu, "Move overlay", history ------------------------------
+        def _page(self, title, tint, h, seed, n_particles):
+            """Water, frame in the colour of a running question, title. The title is the only text of the head."""
+            self._background(h, seed=seed, n_particles=n_particles)
             c = self.cv
-            sep = _mix(GLOW, BOTTOM, 0.72)
-            y0 = H_HIST - 32
-            c.create_line(24, y0, W - 24, y0, fill=sep, width=1)
-            col = (W - 48) / 3.0
-            for i, (key, label) in enumerate(menu["keys"]):
-                x = 24 + (i % 3) * col
-                y = y0 + 22 + (i // 3) * 26
-                kw = _width(key, F_LABEL_B) + 16
-                c.create_polygon(*_rounded(x, y - 10, x + kw, y + 10, 8, 3), fill=PANEL,
-                                 outline=_mix(GLOW, PANEL, 0.45), width=1)
-                self._block(x, y - 10, x + kw, y + 10)
-                self._text(x + kw / 2.0, y, key, F_LABEL_B, GLOW)
-                self._text(x + kw + 8, y, _fit(label, col - kw - 16, F_LABEL), F_LABEL, TEXT, anchor="w")
-            y1 = h - 40
-            c.create_line(24, y1, W - 24, y1, fill=sep, width=1)
-            ys = h - 20
-            c.create_oval(24, ys - 3, 30, ys + 3, fill=BRIGHT, outline="")
-            self._block(24, ys - 3, 30, ys + 3)
-            version = menu["version"]
-            self._text(W - 24, ys, version, F_LABEL, MUTED, anchor="e")
-            x, room = 40.0, W - 24 - _width(version, F_LABEL) - 24 - 40
-            # a fourth pair (collecting screenshots) first narrows the gaps, then moves the pairs closer
-            # (the width estimate runs about a fifth wide), and only then cuts
-            needs = [_width(label.upper(), F_LABEL) * 1.2 + 8 + _width(value, F_LABEL_B) for label, value in menu["status"]]
-            gap = 24 if sum(needs) + 24 * (len(needs) - 1) <= room else \
-                max(12.0, (room - sum(needs)) / max(1, len(needs) - 1))
-            total = sum(needs) + gap * (len(needs) - 1)
-            squeeze = 1.0 if total <= room else max(0.82, room / total)   # positions only, never the type
-            for label, value in menu["status"]:
-                lab = label.upper()
-                lw = _width(lab, F_LABEL) * 1.2     # capitals run wider than the estimate
-                need = lw + 8 + _width(value, F_LABEL_B)
-                if need * squeeze > room + 0.5:              # rounding: the squeeze fills the room exactly
-                    value = _fit(value, max(0.0, (room - lw - 8) / 0.90), F_LABEL_B)
-                    need = lw + 8 + _width(value, F_LABEL_B)
-                self._text(x, ys, lab, F_LABEL, MUTED, anchor="w")
-                self._text(x + lw * squeeze + 8, ys, value, F_LABEL_B, GLOW, anchor="w")
-                step = (need + gap) * squeeze
-                x += step
-                room -= step
+            if tint != GLOW:
+                c.create_polygon(*_rounded(3, 3, W - 4, h - 4, RADIUS - 3, 8), fill="", outline=tint, width=2)
+            c.create_oval(24, 27, 32, 35, fill=tint, outline="")
+            self._block(24, 27, 32, 35)
+            font = _largest(title, 290, "Bahnschrift", (16, 15, 14, 13, 12, 11))
+            self._text(42, 31, _fit(title, 290, font), font, tint if tint != GLOW else TEXT, anchor="w")
 
-        def show_history(self, history, seconds=None, menu=None):
+        def _page_open(self, seconds, entering, frame=None):
+            """Starts the entrance; without it the page stands at once, the particles where they come to rest."""
+            opened = not self.visible
+            self._show(seconds)
+            if entering:
+                self._particles_to(0)
+                self.chain.start(84, self._particles_to)
+                if frame:
+                    self.chain.start(16, frame)
+            else:
+                self._particles_to(PARTICLES_MS)
+                if frame:
+                    frame(ROUTE_MS)
+            if opened:
+                self._play("open")
+
+        def _particles_to(self, t):
+            self.particles.position(self.cv, min(t, PARTICLES_MS))
+            return t < PARTICLES_MS
+
+        def _halo(self, x0, y0, x1, y1, r, tint, h):
+            """Light that spreads from a selected capsule into the water around it (computed once per place)."""
+            key = ("schein", x0, y0, x1, y1, tint, h)
+            if key not in self.cache:
+                m = 16
+                bw, bh = int(x1 - x0) + 2 * m, int(y1 - y0) + 2 * m
+                a = np.zeros((bh, bw), np.float32)
+                poly = np.array(_rounded(m, m, bw - m, bh - m, r), np.float32).reshape(-1, 2)
+                cv2.fillPoly(a, [np.round(poly).astype(np.int32)], 1.0)
+                a = 0.42 * cv2.GaussianBlur(a, (0, 0), 7) * MASK.crop(W, h, int(x0) - m, int(y0) - m, bw, bh)
+                self.cache[key] = _alpha_image(self.tk, tint, a)
+            self.cv.create_image(int(x0) - 16, int(y0) - 16, anchor="nw", image=self.cache[key], tags=("licht",))
+
+        def _capsule(self, x0, y0, x1, y1, r, fill, outline, width=1, halo=None, h=0):
+            if halo:
+                self._halo(x0, y0, x1, y1, r, halo, h)
+            self.cv.create_polygon(*_rounded(x0, y0, x1, y1, r), fill=fill, outline=outline, width=width)
+            self._block(x0, y0, x1, y1)
+
+        def _pointer(self, x, y):
+            self.cv.create_polygon(x, y - 5, x + 8, y, x, y + 5, fill=DARK, outline="")
+
+        def _bubbles(self, x0, x1, y, r, hist, full, empty):
+            """Fill level: one bubble per place, the taken ones are full of light."""
+            for k in range(hist["max"]):
+                x = x0 + r + k * (x1 - x0 - 2.0 * r) / max(1, hist["max"] - 1)
+                on = k < hist["count"]
+                self.cv.create_oval(x - r, y - r, x + r, y + r, fill=full if on else "", outline=full if on else empty)
+            self._block(x0, y - r, x1, y + r)
+
+        def _key_bar(self, pairs, y):
+            """Keys with their labels on one line, spread over the full width. Keys are set in Consolas, which
+            has the arrows."""
+            room = W - 48.0
+
+            def key_w(key):
+                return _width(key, F_KEY) + 14
+            spare = room - sum(key_w(k) + 7 for k, _ in pairs)
+            font = next((("Segoe UI", p) for p in (9, 8) if sum(_width(t, ("Segoe UI", p)) for _, t in pairs)
+                         + 12 * (len(pairs) - 1) <= spare), F_LABEL)
+            cut = max(0.0, sum(_width(t, font) for _, t in pairs) + 8.0 * (len(pairs) - 1) - spare) / max(1, len(pairs))
+            widths = [max(20.0, _width(t, font) - cut) for _, t in pairs]
+            gap = max(8.0, (spare - sum(widths)) / max(1, len(pairs) - 1))
+            x = 24.0
+            for (key, label), lw in zip(pairs, widths):
+                kw = key_w(key)
+                self._capsule(x, y - 10, x + kw, y + 10, 8, PANEL, _mix(GLOW, PANEL, 0.55))
+                self._text(x + kw / 2.0, y, key, F_KEY, GLOW)
+                self._text(x + kw + 7, y, _fit(label, lw + 0.5, font), font, TEXT, anchor="w")
+                x += kw + 7 + lw + gap
+
+        def _foot(self, menu, h):
+            self.cv.create_line(24, h - BAR_H, W - 24, h - BAR_H, fill=SEPARATOR)
+            self._key_bar(menu["nav"], h - 23)
+
+        def show_menu(self, menu, seconds=None):
+            entering = not self.visible or self.view != "menu"
             self._stop()
-            self.view = "history"
+            self.view = "menu"
+            h = MENU_PAGE_H
+            self._page(menu["title"], GLOW, h, 19, 20)
             c = self.cv
-            tk = self.tk
-            entries = list(history or [])[:5]
-            h = H_HIST + MENU_H if menu else H_HIST
-            self._background(h, seed=17)
-            self._text(24, 24, tr("history"), F_LABEL_B, GLOW, anchor="w")
-            if entries:
-                self._text(W - 24, 24, tr("history_sub", n=len(entries)), F_LABEL, MUTED, anchor="e")
-            cell = 10
-            gx, gy = 24, 42
-            self._world_map(gx, gy, cell)
+            x = W - 24.0
+            self._text(x, 31, menu["version"], F_LABEL, MUTED, anchor="e")
+            x -= _width(menu["version"], F_LABEL) + 14
+            for label, value in menu["status"][3:4]:            # collecting screenshots; the rest stands in the rows
+                self._text(x, 31, value, F_LABEL_B, GLOW, anchor="e")
+                x -= _width(value, F_LABEL_B) + 8
+                self._text(x, 31, _fit(label, 110, F_LABEL), F_LABEL, MUTED, anchor="e")
+
+            items = menu["items"]
+            pitch = MENU_ROWS_H / float(max(1, len(items)))
+            for i, it in enumerate(items):
+                y0 = int(round(MENU_TOP + i * pitch))
+                y1 = y0 + int(min(pitch, 60)) - 6
+                y = (y0 + y1) / 2.0
+                on = it["selected"]
+                self._capsule(24, y0, W - 24, y1, 14, GLOW if on else PANEL, BRIGHT if on else LINE,
+                              halo=GLOW if on else None, h=h)
+                if on:
+                    self._pointer(37, y)
+                room, value_room = 430 - 54, 104
+                if it["key"]:
+                    kw = _width(it["key"], F_KEY) + 14
+                    self._capsule(430 - kw, y - 10, 430, y + 10, 8, GLOW if on else BOTTOM, DARK if on else LINE)
+                    self._text(430 - kw / 2.0, y, it["key"], F_KEY, DARK if on else MUTED)
+                    room -= kw + 10
+                elif it["id"] == "history" and menu.get("history"):
+                    self._bubbles(312, 430, y, 4, menu["history"], DARK if on else GLOW,
+                                  _mix(GLOW, DARK, 0.45) if on else "#2a5c60")
+                    room = 312 - 54 - 10
+                elif it["value"]:
+                    room, value_room = 330, 148
+                font = _largest(it["label"], room, "Bahnschrift", (14, 13, 12, 11, 10))
+                self._text(54, y, _fit(it["label"], room, font), font, DARK if on else TEXT, anchor="w")
+                if it["value"]:
+                    font = _largest(it["value"], value_room, "Segoe UI", (11, 10, 9, 8))
+                    self._text(W - 38, y, _fit(it["value"], value_room, font), font, DARK if on else GLOW, anchor="e")
+
+            self._key_bar(menu["keys"], h - BAR_H - 20)         # the keys that have no row of their own
+            self._foot(menu, h)
+            c.tag_raise("text")
+            self._page_open(seconds, entering)
+
+        def _sort_symbol(self, sort, x, y, color):
+            """Rising bars, falling bars or a route through four points."""
+            c = self.cv
+            if sort == "route":
+                pts = ((-18, 6), (-6, -6), (6, 5), (18, -7))
+                c.create_line(*[v for dx, dy in pts for v in (x + dx, y + dy)], fill=color, width=2)
+                for dx, dy in pts:
+                    c.create_oval(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3, outline="", fill=color)
+                return
+            for k in range(4):
+                tall = 4 + 4 * (k if sort == "old" else 3 - k)
+                c.create_line(x - 12 + 8 * k, y + 8, x - 12 + 8 * k, y + 8 - tall, fill=color, width=4)
+
+        def _instruments(self, hist):
+            """Right of the map: fill level, length, and the two actions."""
+            x0, x1 = IX0, IX1
+            text = tr("hist_count", n=hist["count"], max=hist["max"])
+            font = _largest(text, x1 - x0, "Segoe UI", (10, 9, 8))
+            self._text(x0, 58, _fit(text, x1 - x0, font), font, TEXT, anchor="w")
+            self._bubbles(x0, x1, 80, 7, hist, GLOW, "#2a5c60")
+            if hist["length"] is not None:
+                text = tr("hist_length", d=int(round(hist["length"])))
+                font = _largest(text, x1 - x0, "Bahnschrift", (20, 18, 16, 15, 14, 13, 12))
+                self._text(x0, 111, _fit(text, x1 - x0, font), font, GLOW, anchor="w")
+            else:
+                self.cv.create_line(x0, 111, x0 + 24, 111, fill="#2a5c60", width=2)
+                self._block(x0, 109, x0 + 24, 113)
+            for act in hist["actions"]:
+                if act["id"] == "sort":
+                    self._sort_box(act, hist)
+                else:
+                    self._clear_box(act)
+
+        def _sort_box(self, act, hist):
+            x0, x1, y0, y1 = IX0, IX1, SORT_Y0, SORT_Y1
+            on = act["selected"]
+            self._capsule(x0, y0, x1, y1, 14, PANEL, GLOW if on else LINE, halo=GLOW if on else None, h=HIST_PAGE_H)
+            self._capsule(x0 + 5, y0 + 5, x1 - 5, y0 + 33, 10, GLOW if on else BOTTOM, GLOW if on else LINE)
+            if on:
+                self._pointer(x0 + 15, y0 + 19)
+            room = x1 - x0 - 44
+            font = _largest(act["label"], room, "Bahnschrift", (13, 12, 11, 10))
+            self._text(x0 + 30, y0 + 19, _fit(act["label"], room, font), font, DARK if on else TEXT, anchor="w")
+            value = act["value"] or hist["sort_label"]
+            font = _largest(value, x1 - x0 - 24, "Bahnschrift", (14, 13, 12, 11, 10))
+            self._text(x0 + 12, y0 + 53, _fit(value, x1 - x0 - 24, font), font, GLOW, anchor="w")
+            for k, sort in enumerate(("old", "new", "route")):
+                tx = x0 + 9 + k * 66
+                active = sort == hist["sort"]
+                self._capsule(tx, y1 - 43, tx + 60, y1 - 9, 10, GLOW if active else BOTTOM, GLOW if active else LINE)
+                self._sort_symbol(sort, tx + 30, y1 - 26, DARK if active else MUTED)
+
+        def _clear_box(self, act):
+            """At rest a quiet capsule; the first question glows amber, the second red with the diver's sign to rise."""
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, CLEAR_Y0, CLEAR_Y1
+            mid = (x0 + x1) / 2.0
+            ask = act["confirm"]
+            on = act["selected"]
+            if not ask:
+                self._capsule(x0, y0, x1, y1, 14, GLOW if on else PANEL, BRIGHT if on else LINE,
+                              halo=GLOW if on else None, h=HIST_PAGE_H)
+                if on:
+                    self._pointer(x0 + 15, (y0 + y1) / 2.0)
+                font, lines = _lines(act["label"], x1 - x0 - 44, "Bahnschrift", (13, 12, 11, 10))
+                for k, line in enumerate(lines):
+                    self._text(x0 + 30, (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 20, line, font,
+                               DARK if on else TEXT, anchor="w")
+                return
+            tint = DIM if ask == 1 else ERROR_RED
+            self._capsule(x0, y0, x1, y1, 14, tint, tint if ask == 1 else BRIGHT, width=2, halo=tint, h=HIST_PAGE_H)
+            if ask == 2:
+                for k in range(9):
+                    x = mid + (k - 4) * 20
+                    c.create_line(x - 6, y0 + 13, x, y0 + 7, x + 6, y0 + 13, fill=DARK, width=2)
+            room = x1 - x0 - 20
+            font, lines = _lines(act["label"], room, "Segoe UI", (11, 10, 9, 8))
+            cut = act["label"].find("? ") + 1           # break after the question mark if both halves fit
+            if cut:
+                halves = [act["label"][:cut], act["label"][cut + 1:]]
+                fits = [f for f in (("Segoe UI", p, "bold") for p in (11, 10, 9))
+                        if max(_width(t, f) for t in halves) <= room]
+                if fits and fits[0][1] >= font[1]:
+                    font, lines = fits[0], halves
+            for k, line in enumerate(lines):
+                self._text(mid, y0 + (32 if ask == 1 else 36) + (k - (len(lines) - 1) / 2.0) * 18, line, font, DARK)
+            for k in range(3):                          # three presses, the ones already made are full
+                x = mid + (k - 1) * 22
+                c.create_oval(x - 4, y1 - 15, x + 4, y1 - 7, outline=DARK, width=2, fill=DARK if k < ask else tint)
+
+        def _chart(self, entries):
+            """World map with the route. Returns draw(p): the route up to fraction p of its length, None if empty."""
+            c = self.cv
+            x1, y1 = MX + MG, MY + MG
+            c.create_rectangle(MX, MY, x1, y1, fill=PANEL, outline="")
+            self._world_map(MX, MY, MC)
+            self.map_box = (MX, MY, x1, y1)
             glow = self._placeholder()
-            points = []
-            for e in reversed(entries):             # old -> new
+            spots = []
+            for i, e in enumerate(entries):
                 z = _cell(e.get("grid", ""))
                 if z:
-                    points.append((gx + (z[0] + 0.5) * cell, gy + (z[1] + 0.5) * cell, e))
-            pts = [(p[0], p[1]) for p in points]
-            n_pts = max(2, 2 * len(pts) + 2)
-            route = None
-            if len(pts) >= 2:
-                route = c.create_line(*_partial(pts, 0.0, n_pts), fill=GLOW, width=2)
-            markers = []
-            for index, (x, y, e) in enumerate(points):
-                num = len(points) - index            # 1 = newest, as in the list
-                e_sure = bool(e.get("sure", True))
-                r = 9 if num == 1 else 8
-                if e_sure:
-                    o = c.create_oval(x - r, y - r, x + r, y + r, fill=BRIGHT if num == 1 else GLOW, outline="",
-                                      state="hidden")
-                    tx = c.create_text(x, y, text=str(num), fill="#021015", font=F_NUM, state="hidden")
+                    spots.append((MX + (z[0] + 0.5) * MC, MY + (z[1] + 0.5) * MC, i))
+            pts = [(x, y) for x, y, _ in spots]
+            if not pts:
+                return None
+            last = len(pts) - 1
+
+            def tone(i):                                # the light fades on the way down
+                return _mix(GLOW, "#1c7377", i / float(max(1, last)))
+            legs = [c.create_line(p[0], p[1], q[0], q[1], fill=tone(i), width=3 if i * 4 < last else 2)
+                    for i, (p, q) in enumerate(zip(pts, pts[1:]))]
+            stops = [[] for _ in pts]                   # what appears when the route reaches a point
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < 30:
+                    continue
+                ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+                ax, ay = p[0] + ux * (d * 0.5 + 4), p[1] + uy * (d * 0.5 + 4)
+                stops[i + 1].append(c.create_polygon(
+                    ax, ay, ax - 10 * ux - 5 * uy, ay - 10 * uy + 5 * ux, ax - 10 * ux + 5 * uy, ay - 10 * uy - 5 * ux,
+                    fill=_mix(tone(i), BRIGHT, 0.2), outline=""))
+            ends = [i in (0, last) for i in range(len(pts))]
+            labels = [str(i + 1) for _, _, i in spots]
+            fonts = [("Segoe UI", 12 if e else 10, "bold") for e in ends]
+            sizes = [(_width(t, f) + 3, 18 if e else 15) for t, f, e in zip(labels, fonts, ends)]
+            radii = [9 if e else 4.5 for e in ends]
+            where = _place_numbers(pts, sizes, radii, self.map_box)
+            for i, ((px, py), (x, y), (w, hh)) in enumerate(zip(pts, where, sizes)):
+                if math.hypot(x - px, y - py) > radii[i] + max(w, hh) / 2.0 + 6:
+                    stops[i].append(c.create_line(px, py, x, y, fill=MUTED))
+            for i, ((x, y), (w, hh)) in enumerate(zip(where, sizes)):
+                stops[i].append(c.create_polygon(*_rounded(x - w / 2.0, y - hh / 2.0, x + w / 2.0, y + hh / 2.0, 4, 3),
+                                                 fill=PANEL, outline=""))
+            # the start is a lamp, the end an empty ring
+            for i, (x, y) in enumerate(pts):
+                r = radii[i] - 1 if ends[i] else 4.5
+                if i == 0:
+                    stops[0].append(c.create_oval(x - r, y - r, x + r, y + r, fill=PANEL, outline=GLOW, width=2))
+                    stops[0].append(c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=BRIGHT, outline=""))
+                elif i == last:
+                    stops[i].append(c.create_oval(x - r, y - r, x + r, y + r, fill=PANEL, outline=BRIGHT, width=2))
                 else:
-                    o = c.create_oval(x - r, y - r, x + r, y + r, fill=PANEL, outline=DIM, width=2, state="hidden")
-                    tx = c.create_text(x, y, text=str(num), fill=DIM, font=F_NUM, state="hidden")
-                markers.append((o, tx))
-            # list on the right
-            lx, ly, row_h = 318, 44, 58
-            if not entries:
-                # empty history: the warning in the amber accent, the hint below it
-                room = W - 24 - lx
-                self._text(lx, 72, tr("no_scan_yet"), F_HEAD, DIM, anchor="nw", width=room)
-                x0, y0, x1, y1 = _text_box(lx, 72, tr("no_scan_yet"), F_HEAD, "nw", room)
-                self._text(lx, y1 + 10, tr("no_scan_sub"), F_TEXT, TEXT, anchor="nw", width=room)
-            for i, e in enumerate(entries):
-                y = ly + i * row_h
-                e_sure = bool(e.get("sure", True))
-                tint = GLOW if e_sure else DIM
-                if e_sure:
-                    c.create_oval(lx, y + 2, lx + 20, y + 22, fill=BRIGHT if i == 0 else GLOW, outline="")
-                    c.create_text(lx + 10, y + 12, text=str(i + 1), fill="#021015", font=F_NUM)
-                else:
-                    c.create_oval(lx, y + 2, lx + 20, y + 22, fill=PANEL, outline=DIM, width=2)
-                    c.create_text(lx + 10, y + 12, text=str(i + 1), fill=DIM, font=F_NUM)
-                self._block(lx, y + 2, lx + 20, y + 22)
-                self._text(lx + 30, y + 12, e.get("grid", "?") + ("" if e_sure else " ?"), F_VALUE,
-                           TEXT if e_sure else tint, anchor="w")
-                self._text(W - 24, y + 12, e.get("time", ""), F_LABEL, MUTED, anchor="e")
-                self._text(lx + 30, y + 30, short(e.get("name", "?"), 24), F_LABEL, TEXT, anchor="w")
-                self._text(lx + 30, y + 47, short(e.get("region", ""), 30), F_LABEL, MUTED, anchor="w")
-            if menu:
-                self._menu_panel(menu, h)
-            else:
-                self._text(24, H_HIST - FOOTER - 4, tr("history_footer"), F_LABEL, MUTED, anchor="w", width=W - 48)
+                    stops[i].append(c.create_oval(x - r, y - r, x + r, y + r, fill=tone(i), outline=PANEL))
+            for i, (x, y) in enumerate(where):
+                stops[i].append(c.create_text(x, y, text=labels[i], fill=BRIGHT, font=fonts[i], tags=("text",)))
 
-            # route glow: computed at half resolution, once per call
-            sx0, sy0, sg = gx - 12, gy - 12, 26 * cell + 24
-
-            def route_glow():
-                k = 2
-                a = np.zeros((sg // k, sg // k), np.float32)
-                q = [(int((x - sx0) / k), int((y - sy0) / k)) for x, y in pts]
-                for i in range(len(q) - 1):
-                    cv2.line(a, q[i], q[i + 1], 1.0, 2, cv2.LINE_AA)
-                for x, y in q:
-                    cv2.circle(a, (x, y), 4, 1.0, -1, cv2.LINE_AA)
-                a = cv2.GaussianBlur(a, (0, 0), 3.5)
-                a = a / max(1e-6, a.max()) * 0.55
-                a = cv2.resize(a, (sg, sg), interpolation=cv2.INTER_LINEAR)
-                a = a * MASK.crop(W, h, sx0, sy0, sg, sg)
-                return _alpha_image(tk, GLOW, a)
-
-            # length up to each point, so the points appear when the route reaches them
-            seg = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)]
+            seg = [math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:])]
             total = max(1e-6, sum(seg))
             arrival = [0.0]
             for l in seg:
                 arrival.append(arrival[-1] + l / total)
+            lit = [False]
+
+            def draw(p):
+                p = min(1.0, p)
+                for i, leg in enumerate(legs):
+                    a, b = arrival[i], arrival[i + 1]
+                    f = min(1.0, max(0.0, (p - a) / (b - a) if b > a else float(p >= a)))
+                    (px, py), (qx, qy) = pts[i], pts[i + 1]
+                    c.coords(leg, px, py, px + (qx - px) * f, py + (qy - py) * f)
+                    c.itemconfig(leg, state="normal" if f > 0 else "hidden")
+                for ids, a in zip(stops, arrival):
+                    for oid in ids:
+                        c.itemconfig(oid, state="normal" if p >= min(1.0, a) - 1e-6 else "hidden")
+                if p >= 1.0 and not lit[0]:
+                    lit[0] = True
+                    self._set_image(glow, "route", self._route_glow(pts), MX - 12, MY - 12)
+            return draw
+
+        def _route_glow(self, pts):
+            """Soft light along the route, computed at half resolution; kept until the route changes."""
+            key = tuple(pts)
+            if self.route_light is None or self.route_light[0] != key:
+                sg = MG + 24
+                a = np.zeros((sg // 2, sg // 2), np.float32)
+                q = [(int((x - MX + 12) / 2), int((y - MY + 12) / 2)) for x, y in pts]
+                for p0, p1 in zip(q, q[1:]):
+                    cv2.line(a, p0, p1, 0.7, 2, cv2.LINE_AA)
+                for i, p0 in enumerate(q):
+                    cv2.circle(a, p0, 4 if i else 8, 1.0, -1, cv2.LINE_AA)
+                a = cv2.GaussianBlur(a, (0, 0), 3.5)
+                a = a / max(1e-6, a.max()) * 0.5
+                a = cv2.resize(a, (sg, sg), interpolation=cv2.INTER_LINEAR)
+                a = a * MASK.crop(W, HIST_PAGE_H, MX - 12, MY - 12, sg, sg)
+                self.route_light = (key, _alpha_image(self.tk, GLOW, a))
+            return self.route_light[1]
+
+        def _logbook(self, entries, empty):
+            """Two even columns of up to five islands: name, then square, region and time. Free places stay rings."""
+            c = self.cv
+            n = len(entries)
+            if not n:
+                head, sub = empty
+                c.create_image(W / 2.0 - 120, LY - 10, anchor="nw", image=self._cone(), tags=("licht",))
+                font = _largest(head, W - 80, "Bahnschrift", (22, 20, 18, 16, 14))
+                self._text(W / 2.0, LY + 92, _fit(head, W - 80, font), font, GLOW)
+                font = _largest(sub, W - 60, "Segoe UI", (10, 9, 8), False)
+                self._text(W / 2.0, LY + 124, _fit(sub, W - 60, font), font, TEXT)
+                return
+            rows = (n + 1) // 2
+            for k in range(2 * LOG_ROWS):
+                col, row = k // LOG_ROWS, k % LOG_ROWS
+                i = col * rows + row
+                x = 24 + 272 * col
+                y = LY + row * LOG_ROW + LOG_ROW / 2.0
+                if row >= rows or i >= n:
+                    c.create_oval(x + 4, y - 8, x + 20, y + 8, outline=LINE, fill="")
+                    self._block(x + 4, y - 8, x + 20, y + 8)
+                    continue
+                e = entries[i]
+                self._block(x + 34, y - 20, x + 260, y + 20)
+                if row:
+                    c.create_line(x + 34, y - LOG_ROW / 2.0, x + 260, y - LOG_ROW / 2.0, fill=SEPARATOR)
+                tint = _mix(GLOW, "#1c7377", i / float(max(1, n - 1)))
+                if i == 0:
+                    c.create_oval(x, y - 12, x + 24, y + 12, fill=BRIGHT, outline=GLOW, width=2)
+                elif i == n - 1:
+                    c.create_oval(x, y - 12, x + 24, y + 12, fill=PANEL, outline=BRIGHT, width=2)
+                else:
+                    c.create_oval(x, y - 12, x + 24, y + 12, fill=PANEL, outline=tint)
+                self._block(x, y - 12, x + 24, y + 12)
+                self._text(x + 12, y, str(i + 1), F_VALUE, DARK if i == 0 else TEXT)
+                sure = e.get("sure", True)
+                grid = e["grid"] + ("" if sure else "?")
+                font = _largest(e["name"], 226, "Segoe UI", (11, 10, 9))
+                self._text(x + 34, y - 9, _fit(e["name"], 226, font), font, TEXT, anchor="w")
+                self._text(x + 34, y + 10, grid, F_VALUE, GLOW if sure else DIM, anchor="w")
+                gw = _width(grid, F_VALUE) + 8
+                self._text(x + 34 + gw, y + 10, _fit(e["region"], 184 - gw, F_SMALL), F_SMALL, MUTED, anchor="w")
+                self._text(x + 260, y + 10, e["time"], F_SMALL, MUTED, anchor="e")
+
+        def show_history(self, entries, seconds=None, menu=None):
+            entries = list(entries or [])[:sma.HISTORY_MAX]
+            hist = (menu or {}).get("history") or {
+                "count": len(entries), "max": sma.HISTORY_MAX, "sort": None, "sort_label": "", "length": None,
+                "actions": [], "empty": ("", "")}
+            key = (hist["sort"], tuple(e["grid"] for e in entries))
+            # moving between the two actions redraws the page without the entrance
+            entering = not self.visible or self.view != "history" or key != self.route_key
+            self._stop()
+            self.view = "history"
+            self.route_key = key
+            ask = max([a["confirm"] for a in hist["actions"]] or [0])
+            # a question colours the frame and its own box; the voyage keeps its colour
+            self._page(tr("hist_title"), (GLOW, DIM, ERROR_RED)[ask], HIST_PAGE_H, 17, 30)
+            draw = self._chart(entries)
+            self._instruments(hist)
+            self._logbook(entries, hist["empty"])
+            if menu:
+                self._foot(menu, HIST_PAGE_H)
+            self.cv.tag_raise("text")
 
             def frame(t):
-                p = _ease_out(_progress(t, 0, 600))
-                if route is not None:
-                    c.coords(route, *_partial(pts, p, n_pts))
-                for (o, tx), a in zip(markers, arrival):
-                    if p >= a - 1e-6:
-                        c.itemconfig(o, state="normal")
-                        c.itemconfig(tx, state="normal")
-                if t >= 600 and "route" not in self.images and pts:
-                    self._set_image(glow, "route", route_glow(), sx0, sy0)
-                return t < 600
-            self.chain.start(16, frame)
-            self._particle_chain()
-            self._show(seconds)
-            self._play("open")
+                if draw:
+                    draw(_ease_out(_progress(t, 0, ROUTE_MS)))
+                return t < ROUTE_MS
+            self._page_open(seconds, entering, frame)
 
     # ------------------------------------------------------------------------
     # Intro

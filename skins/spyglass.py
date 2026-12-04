@@ -43,6 +43,24 @@ GRID_LINE5 = "#2c3e4e"
 MAP_BG = "#0a1520"
 BLADE = ("#7a5c22", "#715420")
 BLADE_EDGE = "#3e2d0e"
+DIM = "#a9b4bf"                 # quiet text
+ENGRAVED = "#1c1204"            # letters cut into the brass
+
+# Pages (menu, "Move overlay", history)
+ARROWS = "\u2191\u2193\u2192\u2190"
+MENU_PAGE_H = 332               # menu and "Move overlay": the rows share MENU_ROWS_H
+MENU_TOP, MENU_ROWS_H = 62, 195
+MENU_X0, MENU_X1 = 170, 586     # rows, right of the small lens
+MENU_PLATE = 34                 # left edge of the plate; the lens juts out beyond it
+MENU_LENS = (80, 158, 78, 14)   # centre, outer radius, width of the ring
+HIST_PAGE_H = 636               # history page, the same for every number of islands
+HIST_LENS = (178, 178, 176, 18)
+HIST_PX, HIST_PY, HIST_LOW = 240, 26, 340   # upper plate: left and top edge; top edge of the lower plate
+MC = 10                         # cell of the chart in the lens; every island lies within 14.2 cells of its middle
+IX0, IX1 = 368, 586             # instruments right of the lens
+SORT_Y0, SORT_Y1 = 138, 252
+CLEAR_Y0, CLEAR_Y1 = 264, 340
+LOG_X, LOG_Y, LOG_ROW, LOG_W = 20, 366, 44, 272     # log: left, top, pitch of its rows, width of a column
 
 # ----------------------------------------------------------------------------
 # Sounds
@@ -402,36 +420,6 @@ def _band(h):
     return np.dstack([col, a]), w
 
 
-def _mini(thumb, confident, new, bg_color, s=30):
-    """Small lens s x s: 2.5 px brass ring, round island image, background colour outside."""
-    m = s / 2.0
-    ri = s - 6
-    th = np.asarray(thumb, np.uint8)
-    wid = int(round(th.shape[1] * ri / float(th.shape[0])))
-    big = cv2.resize(th, (wid, ri), interpolation=cv2.INTER_AREA).astype(np.float32)
-    x0 = (wid - ri) // 2
-    island = big[:, x0:x0 + ri]
-    if not confident:
-        island = cv2.GaussianBlur(island, (0, 0), 1.2)
-        gray = island.mean(axis=2, keepdims=True) / 255.0
-        island = gray * _rgb(AMBER_TONE) * 0.7 + island * 0.1
-    island = _vignette(island, GLASS, 0.3)
-    out = np.zeros((s, s, 3), np.float32) + _rgb(bg_color)
-    out[3:3 + ri, 3:3 + ri] = island
-    yy, xx = np.mgrid[0:s, 0:s].astype(np.float32)
-    d = np.sqrt((xx + 0.5 - m) ** 2 + (yy + 0.5 - m) ** 2)
-    ang = np.degrees(np.arctan2(-(yy + 0.5 - m), xx + 0.5 - m))
-    light = np.clip(0.55 + 0.45 * np.cos(np.radians(ang - 135)), 0, 1)[..., None]
-    ring = _rgb(BRASS_DARK) * (1 - light) + _rgb(BRASS_LIGHT) * light
-    if new:
-        ring = ring * 0.25 + _rgb(SEA_GREEN) * 0.75
-    a_ring = np.clip(m + 0.5 - d, 0, 1) * np.clip(d - (m - 3.0), 0, 1)
-    a_out = np.clip(d - (m - 0.5), 0, 1)
-    out = out * (1 - a_ring[..., None]) + ring * a_ring[..., None]
-    out = out * (1 - a_out[..., None]) + _rgb(bg_color) * a_out[..., None]
-    return out
-
-
 # Character widths (per character 32..126, in hundredths of an em): r = Segoe UI,
 # b = Segoe UI Semibold and Bahnschrift bold, g = Georgia bold. Used to shorten texts and keep a
 # safety margin without measuring fonts at runtime.
@@ -476,6 +464,100 @@ def _fit(text, pt, face, max_px):
         if _text_width(t, pt, face) <= max_px:
             return t
     return ELL
+
+
+def _needs(text, pt, face="r"):
+    """Width to reserve for a text: the estimate plus the usual safety margin."""
+    return _text_width(text, pt, face) / 0.88
+
+
+def _size_for(text, room, sizes, face="b"):
+    """Largest of the sizes at which text fits into room, otherwise the last one."""
+    return next((pt for pt in sizes if _needs(text, pt, face) <= room), sizes[-1])
+
+
+def _shorten(text, pt, face, room):
+    return _fit(text, pt, face, room * 0.88)
+
+
+def _fit_lines(text, room, sizes, face, count):
+    """Largest size at which text fits into that many lines of whole words: (size, lines)."""
+    for pt in sizes:
+        out = []
+        for word in text.split():
+            if out and _needs(out[-1] + " " + word, pt, face) <= room:
+                out[-1] += " " + word
+            else:
+                out.append(word)
+        if len(out) <= count and all(_needs(t, pt, face) <= room for t in out):
+            return pt, out
+    return sizes[-1], [_shorten(text, sizes[-1], face, room)]
+
+
+def _lens_rim(ro, rw, ticks):
+    """Brass ring as one image with a hard outer edge and nothing inside, to lie on top of a plate."""
+    ring = _Ring(ro, rw, ticks)
+    col = ring.col.copy()
+    for k, (x0, y0, x1, y1, _) in enumerate(ring.tiles):
+        col[y0:y1, x0:x1] = ring.tile(k, ((135.0, 0.9, 6.0),))
+    return _png(np.dstack([col, ((ring.d <= ro) & (ring.d >= ring.rg - 1)) * 255.0]))
+
+
+def _crosses(p, q, box):
+    """Does the segment p-q touch the box (x0, y0, x1, y1)?"""
+    t0, t1 = 0.0, 1.0
+    for a, d, lo, hi in ((p[0], q[0] - p[0], box[0], box[2]), (p[1], q[1] - p[1], box[1], box[3])):
+        if abs(d) < 1e-9:
+            if a < lo or a > hi:
+                return False
+            continue
+        u, v = (lo - a) / d, (hi - a) / d
+        t0, t1 = max(t0, min(u, v)), min(t1, max(u, v))
+    return t0 <= t1
+
+
+def _overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _place_numbers(points, sizes, radii, lens):
+    """Centres for the numbers of the points: near their own point, inside the lens (x, y, radius), never on
+    another number or on a point, and off the route where that is possible. The most crowded choose first."""
+    lx, ly, lr = lens
+    dots = [(x - r - 1, y - r - 1, x + r + 1, y + r + 1) for (x, y), r in zip(points, radii)]
+    segs = list(zip(points, points[1:]))
+
+    def crowd(p):
+        return sum(1 for q in points if math.hypot(q[0] - p[0], q[1] - p[1]) < 34)
+    placed, boxes = {}, []
+    for i in sorted(range(len(points)), key=lambda i: (-crowd(points[i]), i)):
+        (px, py), (w, h) = points[i], sizes[i]
+        best = None
+        for d in range(0, 130, 5):
+            if best is not None and best[0] <= d * 0.5:
+                break                                   # farther out can only cost more
+            for k in range(16):
+                a = k * math.pi / 8
+                x = px + math.cos(a) * (radii[i] + w / 2.0 + 2 + d)
+                y = py + math.sin(a) * (radii[i] + h / 2.0 + 2 + d)
+                box = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+                if math.hypot(abs(x - lx) + w / 2.0, abs(y - ly) + h / 2.0) > lr:
+                    continue
+                if any(_overlap(box, b) for b in dots) or any(_overlap(box, b) for b in boxes):
+                    continue
+                cost = d * 0.5 + 5.0 * sum(1 for p, q in segs if _crosses(p, q, box))
+                cost += 9.0 * sum(1 for b in boxes if _crosses((px, py), (x, y), b))
+                cost += 9.0 * sum(1 for j, b in enumerate(dots) if j != i and _crosses((px, py), (x, y), b))
+                # a placed number must not hide the link of an earlier one
+                cost += 9.0 * sum(1 for j, q in placed.items() if _crosses(points[j], q, box))
+                if best is None or cost < best[0]:
+                    best = (cost, x, y, box)
+        if best is None:                                # far too crowded: towards the middle of the lens
+            f = min(1.0, (lr - w) / max(1.0, math.hypot(px - lx, py - ly)))
+            best = (0, lx + (px - lx) * f, ly + (py - ly) * f, (px, py, px, py))
+        placed[i] = (best[1], best[2])
+        boxes.append(best[3])
+    return [placed[i] for i in range(len(points))]
 
 
 def _starry_sea(d):
@@ -553,8 +635,6 @@ def setup(sma):
         sound = None
         W = 600
         H = 364                                # window height
-        H_STRIP = 448
-        MENU_H = 96                            # F10 menu: a brass plaque below the instrument
         LX, LY, RO, RW = 150, 170, 150, 18     # lens
         RG = 132                               # glass radius
         GLOSS_BASE = ((135.0, 0.9, 6.0),)     # highlight top left (angle, strength, width px)
@@ -591,7 +671,8 @@ def setup(sma):
             self.img = None
             self.band = None             # glint band, computed once
             self.band_w = 0
-            self.minis = []
+            self.lens_images = {}        # images of the page lenses, computed on first use
+            self.route_key = None
             self.iris = {}             # opening angle -> eight positions (point lists per blade)
             r.withdraw()
             r.update_idletasks()
@@ -717,16 +798,18 @@ def setup(sma):
                 self.cv.itemconfig(self.ring_items[k], image=im)
             self.gloss_now = gloss
 
-        def _positions(self, open_deg):
-            """Iris positions from 0 to open_deg on an ease-out curve, computed once per opening angle."""
-            if open_deg not in self.iris:
+        def _positions(self, open_deg, lens=None):
+            """Iris positions from 0 to open_deg on an ease-out curve, computed once per opening angle and lens."""
+            lx, ly, rg = lens or (self.LX, self.LY, self.RG)
+            key = (open_deg, lx, ly, rg)
+            if key not in self.iris:
                 st = []
                 for k in range(self.STEPS + 1):
                     p = k / float(self.STEPS)
                     w = open_deg * (1 - (1 - p) ** 2)
-                    st.append([_blade(self.LX, self.LY, self.RG, w, j) for j in range(8)])
-                self.iris[open_deg] = st
-            return self.iris[open_deg]
+                    st.append([_blade(lx, ly, rg, w, j) for j in range(8)])
+                self.iris[key] = st
+            return self.iris[key]
 
         def _set_blades(self, points):
             c = self.cv
@@ -738,9 +821,8 @@ def setup(sma):
                 for k, it in enumerate(self.blades):
                     c.coords(it, *points[k])
 
-        def _iris_runner(self, open_deg, duration):
-            """Frame callback: moves the blades only when a new position is due."""
-            st = self._positions(open_deg)
+        def _iris_runner(self, st, duration):
+            """Frame callback: moves the blades through the positions st, only when a new position is due."""
             last = [0]
 
             def step(t):
@@ -866,15 +948,14 @@ def setup(sma):
                 return spaced
             return [_fit(t.upper(), 8, "r", m) for t, m in entries]
 
-        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None):
+        def show_result(self, res, sure, ms, thumb, frames, seconds=sma.OVERLAY_SECONDS, history=None, note=None):
             single_screen = not (self.visible and self.view == "scanning")
             self.chain.stop()
             self.view = "result"
             inl, name = res[0]
             second = res[1] if len(res) > 1 else (0, "-")
             grid, region = sma.INFO.get(name, ("?", "?"))
-            has_strip = bool(history) and len(history) > 1
-            h = self.H_STRIP if has_strip else self.H
+            h = self.H
             accent = SEA_GREEN if sure else AMBER_TONE
             self._build(h)
             c = self.cv
@@ -944,9 +1025,9 @@ def setup(sma):
             c.create_text(self.DR, y3, anchor="e", text=str(frames), fill=IVORY, font=("Segoe UI Semibold", 10))
             # World map
             ring = self._world_map(grid, accent, sure)
-            # History strip and footer
-            strip_items = self._history_strip(history) if has_strip else []
             self._footer(tr("footer"), h, ms)
+            if note:
+                self._note_plaque(note)
             # Name and coordinate last (drawn on top)
             gr = 20 if len(name) < 20 else 14
             label = name if sure else name + " ?"
@@ -960,23 +1041,18 @@ def setup(sma):
 
             # Timeline; on the game screen it is compressed so decoration lasts at most 400 ms
             f = 0.48 if single_screen else 1.0
-            iris = self._iris_runner(open_deg, self.T_IRIS * f)
+            iris = self._iris_runner(self._positions(open_deg), self.T_IRIS * f)
             value = min(1.0, inl / 150.0)
             cell = _cell(grid)
             b0, b1 = 200 * f, 500 * f
             m0, m1, m2 = 300 * f, 550 * f, 700 * f
             g0, g1 = 350 * f, 800 * f
-            end = max(g1, b1, m2, 50 * (len(strip_items) - 1)) + 20
+            end = max(g1, b1, m2) + 20
             band = {"item": None}
             xa, xb = self.LX - self.RG - 70, self.LX + self.RG + 40
 
             def frame(t):
                 iris(t)
-                for i, items in enumerate(strip_items):
-                    if i * 50 <= t and items:
-                        for it in items:
-                            c.itemconfig(it, state="normal")
-                        strip_items[i] = None
                 if t > 0 and band["item"] is None and t < b1:
                     if self.band is None:
                         rgba, self.band_w = _band(2 * self.RG)
@@ -1078,142 +1154,473 @@ def setup(sma):
             dy = round(dy)
             self.cv.coords(ring, cx - 4, cy - 4 + dy, cx + z + 4, cy + z + 4 + dy)
 
-        def _history_strip(self, history):
-            """Five small lenses (30 px) below the data and map, coordinate and name underneath; staggered."""
+        def _note_plaque(self, note):
+            """History full: an amber plaque below the lens, outside the plate."""
             c = self.cv
-            self.minis = []
-            out = []
-            y0 = 330
-            part = (self.RIGHT_EDGE - self.FOOTER_X) / 5.0
-            free = (part - 6) * 0.88
-            for i, e in enumerate(history[:5]):
-                mx = self.FOOTER_X + part * i + part / 2.0
-                arr = _mini(e["thumb"], e["sure"], i == 0, PLATE, 30)
-                im = self.tk.PhotoImage(data=_ppm(arr), format="PPM")
-                self.minis.append(im)
-                st = "normal" if i == 0 else "hidden"
-                items = [c.create_image(round(mx - 15), y0, anchor="nw", image=im, state=st)]
-                col = (SEA_GREEN if i == 0 else IVORY) if e["sure"] else AMBER_TONE
-                items.append(c.create_text(mx, y0 + 42, text=e["grid"] + ("" if e["sure"] else " ?"), fill=col,
-                                           font=("Segoe UI Semibold", 9), state=st))
-                items.append(c.create_text(mx, y0 + 59, text=_fit(e["name"], 8, "r", free), fill="#d5dae0",
-                                           font=("Segoe UI", 8), state=st))
-                out.append(None if i == 0 else items)
-            return out
+            x0, y0, x1, y1 = 4, 325, 221, self.H - 3
+            c.create_polygon(_round_rect(x0, y0, x1, y1, 7), fill=AMBER_TONE, outline=RIM, width=2)
+            for x in (x0 + 8, x1 - 8):
+                c.create_oval(x - 3, (y0 + y1) / 2.0 - 3, x + 3, (y0 + y1) / 2.0 + 3, fill=BRASS_DARK, outline=RIM)
+            room = x1 - x0 - 30
+            pt, lines = _fit_lines(note, room, (9, 8), "b", 2)
+            cut = note.find("·") + 1
+            halves = [note[:cut].strip(), note[cut:].strip()]
+            if len(lines) > 1 and cut and all(_needs(t, pt, "b") <= room for t in halves):
+                lines = halves                          # rather break at the dot
+            for k, line in enumerate(lines):
+                c.create_text((x0 + x1) / 2.0, (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 15, text=line,
+                              fill=NIGHT, font=("Segoe UI Semibold", pt))
 
-        def _menu_panel(self, menu, h):
-            """F10 menu: a brass plaque screwed on below the lens and the plate; the keys as engraved brass
-            buttons in two rows of three, below an engraved line the status and the version."""
-            c = self.cv
-            W = self.W
-            x0, y0, x1, y1 = 6, self.H + 4, W - 2, h - 3
-            c.create_polygon(_round_rect(x0, y0, x1, y1, 12), fill=PLATE, outline=RIM, width=2)
-            c.create_polygon(_round_rect(x0 + 3, y0 + 3, x1 - 3, y1 - 3, 10), fill="", outline=BRASS_DARK, width=1)
-            for sx, sy in ((x0 + 13, y0 + 13), (x1 - 13, y0 + 13), (x0 + 13, y1 - 13), (x1 - 13, y1 - 13)):
-                c.create_oval(sx - 4, sy - 4, sx + 4, sy + 4, fill=BRASS_DARK, outline=BRASS)
-                c.create_line(sx - 3, sy + 2, sx + 3, sy - 2, fill=BLADE_EDGE)
-            col = (W - 60) / 3.0
-            for i, (key, label) in enumerate(menu["keys"]):
-                x = 32 + (i % 3) * col
-                y = y0 + 20 + (i // 3) * 24
-                kw = _text_width(key, 8, "b") + 12
-                c.create_polygon(_round_rect(x, y - 9, x + kw, y + 9, 4, 3), fill=BRASS, outline=BRASS_DARK)
-                c.create_line(x + 4, y - 8, x + kw - 4, y - 8, fill=BRASS_LIGHT)
-                c.create_text(x + kw / 2.0, y, text=key, fill=NIGHT, font=("Segoe UI Semibold", 8))
-                c.create_text(x + kw + 7, y, anchor="w", text=_fit(label, 9, "r", (col - kw - 18) * 0.88),
-                              fill=IVORY, font=("Segoe UI", 9))
-            yl = y0 + 57
-            c.create_line(32, yl, W - 34, yl, fill=ENGRAVING)
-            c.create_line(32, yl + 1, W - 34, yl + 1, fill=RIM)
-            ys = y0 + 72
-            vw = _text_width(menu["version"], 8)
-            c.create_text(W - 34, ys, anchor="e", text=menu["version"], fill=BRASS, font=("Segoe UI", 8))
-            x, end = 32.0, W - 34 - vw - 20
-            for k, (label, value) in enumerate(menu["status"]):
-                if k:
-                    c.create_oval(x - 11, ys - 2, x - 7, ys + 2, fill=BRASS_DARK, outline=BRASS)
-                lab = _fit(label.upper(), 8, "b", max(10.0, (end - x) * 0.5 * 0.88))
-                lw = _text_width(lab, 8, "b") / 0.88
-                value = _fit(value, 9, "b", max(10.0, (end - x - lw - 6) * 0.88))
-                c.create_text(x, ys, anchor="w", text=lab, fill=ENGRAVING, font=("Segoe UI Semibold", 8))
-                c.create_text(x + lw + 6, ys, anchor="w", text=value, fill=SEA_GREEN, font=("Segoe UI Semibold", 9))
-                x += lw + 6 + _text_width(value, 9, "b") / 0.88 + 20
-
-        def show_history(self, history, seconds=None, menu=None):
-            self.chain.stop()
-            self.view = "history"
-            self._build(self.H)
-            h = self.H + self.MENU_H if menu else self.H
+        # --- Pages: the voyage in the lens above, the log below ------------
+        def _page(self, h, outline, left):
+            """Body of a page: one plate with the usual gradient.
+            outline = polygon of the plate, left(y) = its left edge."""
             self._set_height(h)
             c = self.cv
-            X = self.TX
-            # Glass: world map with route
-            z = 7
-            G = 26 * z
-            x0, y0 = self.LX - G // 2, self.LY - G // 2
-            c.create_rectangle(x0, y0, x0 + G, y0 + G, fill=MAP_BG, outline=GRID_LINE5)
-            for k in range(1, 26):
-                f = GRID_LINE5 if k % 5 == 0 else GRID_LINE
-                c.create_line(x0 + k * z, y0 + 1, x0 + k * z, y0 + G, fill=f)
-                c.create_line(x0 + 1, y0 + k * z, x0 + G, y0 + k * z, fill=f)
-            pts = []
-            for i, e in enumerate(history[:5]):
-                zl = _cell(e["grid"])
-                if zl:
-                    pts.append((x0 + zl[0] * z + z / 2.0, y0 + zl[1] * z + z / 2.0, i, e["sure"]))
-            for (xa, ya, _, _), (xb, yb, _, _) in zip(pts, pts[1:]):
-                c.create_line(xa, ya, xb, yb, fill=SEA_GREEN, dash=(4, 3), width=2)
-            for x, y, i, s in reversed(pts):
-                col = SEA_GREEN if s else AMBER_TONE
-                if i == 0:
-                    c.create_oval(x - 11, y - 11, x + 11, y + 11, outline=IVORY, width=1)
-                if s:
-                    c.create_oval(x - 8, y - 8, x + 8, y + 8, fill=col, outline=col)
-                    c.create_text(x, y, text=str(i + 1), fill=NIGHT, font=("Segoe UI Semibold", 8))
-                else:                                   # unsure: hollow
-                    c.create_oval(x - 8, y - 8, x + 8, y + 8, fill=MAP_BG, outline=col, width=2)
-                    c.create_text(x, y, text=str(i + 1), fill=col, font=("Segoe UI Semibold", 8))
-            self._set_blades(self._positions(55.0)[0])
-            self._glass_rim()
-            # Plate: list
-            if history:
-                lead = tr("history_sub", n=len(history[:5]))
-                c.create_text(X, self.PY0 + 16, anchor="w",
-                              text=self._labels([(lead, (self.RIGHT_EDGE - X) * 0.88)])[0],
-                              fill=SEA_GREEN, font=("Segoe UI Semibold", 8))
-            else:
-                c.create_text(X, self.PY0 + 88, anchor="w",
-                              text=_fit(tr("no_scan_yet"), 16, "b", (self.RIGHT_EDGE - X) * 0.88), fill=AMBER_TONE,
-                              font=("Bahnschrift", 16, "bold"))
-                c.create_text(X, self.PY0 + 114, anchor="nw", text=tr("no_scan_sub"), fill="#a9b4bf",
-                              font=("Segoe UI", 9), width=int((self.RIGHT_EDGE - X) * 0.88))
-            for i, e in enumerate(history[:5]):
-                y = self.PY0 + 34 + i * 52
-                s = e["sure"]
-                col = SEA_GREEN if s else AMBER_TONE
-                if i == 0:
-                    c.create_rectangle(X - 4, y - 3, self.W - 10, y + 46, fill="#16283a", outline="#24405a")
-                if s:
-                    c.create_oval(X + 1, y + 7, X + 27, y + 33, outline=col, width=2)
-                else:
-                    c.create_oval(X + 1, y + 7, X + 27, y + 33, outline=col, width=1, fill=PLATE)
-                c.create_text(X + 14, y + 20, text=str(i + 1), fill=col, font=("Segoe UI Semibold", 9))
-                kt = e["grid"] + ("" if s else " ?")
-                kw = _text_width(kt, 15, "b")
-                c.create_text(self.W - 22, y + 13, anchor="e", text=kt, fill=col, font=("Bahnschrift", 15, "bold"))
-                c.create_text(self.W - 22, y + 33, anchor="e", text=e["time"], fill=BRASS, font=("Segoe UI", 9))
-                n_free = (self.W - 22 - kw - 10 - (X + 36)) * 0.88
-                c.create_text(X + 36, y + 13, anchor="w", text=_fit(e["name"] + ("" if s else " ?"), 11, "g", n_free),
-                              fill=IVORY, font=("Georgia", 11, "bold"))
-                c.create_text(X + 36, y + 33, anchor="w", text=_fit(e["region"], 9, "r", n_free), fill="#a9b4bf",
-                              font=("Segoe UI", 9))
-            if menu:
-                self._menu_panel(menu, h)
-            else:
-                self._footer(tr("history_footer"), self.H)
+            c.delete("all")
+            self.blades = []
+            self.map_box = None
+            W = self.W
+            c.create_polygon(outline, fill=PLATE, outline=RIM, width=2)
+            shades = ("#13202f", "#121f2d", "#111d2b", "#101c2a", "#0f1b28", "#0e1a27", "#0e1926")
+            y0, y1 = min(outline[1::2]) + 14, h - 17
+            hb = (y1 - y0) / float(len(shades))
+            for i, f in enumerate(shades):
+                ya, yb = round(y0 + i * hb), round(y0 + (i + 1) * hb)
+                for a, b in ((ya, min(yb, HIST_LOW + 14)), (max(ya, HIST_LOW + 14), yb)):
+                    if a < b:
+                        xl = left(a) + 4
+                        c.create_polygon(xl, a, W - 4, a, W - 4, b, xl, b, fill=f, outline="")
+
+        def _lens(self, lens, name, make):
+            """Glass of a page lens; returns its (x, y, glass radius). make(d) gives the picture behind it."""
+            x, y, ro, rw = lens
+            rg = ro - rw
+            self.cv.create_oval(x - rg - 2, y - rg - 2, x + rg + 2, y + rg + 2, fill=GLASS, outline="")
+            if make:
+                if name not in self.lens_images:
+                    self.lens_images[name] = self.tk.PhotoImage(data=_png(_round_alpha(make(2 * rg))), format="PNG")
+                self.cv.create_image(x - rg, y - rg, anchor="nw", image=self.lens_images[name])
+            return x, y, rg
+
+        def _lens_ring(self, lens):
+            x, y, ro, rw = lens
+            if lens not in self.lens_images:
+                self.lens_images[lens] = self.tk.PhotoImage(data=_lens_rim(ro, rw, ro < 100), format="PNG")
+            self.cv.create_image(x - ro, y - ro, anchor="nw", image=self.lens_images[lens])
+            rg = ro - rw
+            self.cv.create_oval(x - rg, y - rg, x + rg, y + rg, outline="#2a1e08", width=2)
+
+        def _page_open(self, seconds, frame, opened):
             self._show(seconds)
-            self._play("open")
-            self.chain.start(16, self._iris_runner(55.0, self.T_IRIS))
+            if frame:
+                self.chain.start(16, frame)
+            if opened:
+                self._play("open")
+
+        def _key_bar(self, pairs, y, x0=20.0):
+            """Keys as engraved brass buttons with their labels on one line, spread over the full width. The
+            arrows are set in Consolas, which is known to have them."""
+            c = self.cv
+            room = self.W - 20.0 - x0
+
+            def parts(key):
+                cut = min([key.find(a) for a in ARROWS if a in key] or [len(key)])
+                return key[:cut], key[cut:]
+
+            def cap(key, pt):
+                a, b = parts(key)
+                return _needs(a, pt, "b"), len(b) * 0.6 * pt * 96 / 72.0
+
+            def needs(pt):
+                return [sum(cap(k, pt)) + 18 + _needs(t, pt) for k, t in pairs]
+            pt = 9 if sum(needs(9)) + 24 <= room else 8
+            gap = max(8.0, (room - sum(needs(pt))) / max(1, len(pairs) - 1))
+            cut = max(0.0, sum(needs(pt)) + 8.0 * (len(pairs) - 1) - room) / max(1, len(pairs))
+            x = x0
+            for key, label in pairs:
+                (a, b), (wa, wb) = parts(key), cap(key, pt)
+                kw = wa + wb + 11
+                lw = max(20.0, _needs(label, pt) - cut)
+                c.create_polygon(_round_rect(x, y - 10, x + kw, y + 10, 4, 3), fill=BRASS, outline=BRASS_DARK)
+                c.create_line(x + 4, y - 9, x + kw - 4, y - 9, fill=BRASS_LIGHT)
+                if b:
+                    c.create_text(x + 5 + wa * 0.95, y, anchor="e", text=a, fill=NIGHT, font=("Segoe UI Semibold", pt))
+                    c.create_text(x + 5 + wa * 0.95, y, anchor="w", text=b, fill=NIGHT, font=("Consolas", pt, "bold"))
+                else:
+                    c.create_text(x + kw / 2.0, y, text=a, fill=NIGHT, font=("Segoe UI Semibold", pt))
+                c.create_text(x + kw + 7, y, anchor="w", text=_shorten(label, pt, "r", lw + 0.5), fill=IVORY,
+                              font=("Segoe UI", pt))
+                x += kw + 7 + lw + gap
+
+        def _button(self, x0, y0, x1, y1, on, r=6):
+            """Unchosen: a dark recess in the plate; chosen: polished brass."""
+            c = self.cv
+            c.create_polygon(_round_rect(x0, y0, x1, y1, r), fill=BRASS if on else NIGHT,
+                             outline=BRASS_LIGHT if on else TRACK, width=2 if on else 1)
+            if on:
+                c.create_line(x0 + r, y0 + 2, x1 - r, y0 + 2, fill="#f2dc9a")
+
+        def _cursor(self, x, y):
+            """Small open lens: marks the chosen item."""
+            c = self.cv
+            c.create_oval(x - 6, y - 6, x + 6, y + 6, fill=GLASS, outline=ENGRAVED, width=2)
+            c.create_oval(x - 3, y - 3, x, y, fill="#9fe9d6", outline="")
+
+        def _gauge(self, x0, x1, y, r, n, filled, full, empty):
+            """One small lens per place, the taken ones lit."""
+            step = (x1 - x0 - 2.0 * r) / max(1, n - 1)
+            for k in range(n):
+                x = x0 + r + k * step
+                self.cv.create_oval(x - r, y - r, x + r, y + r, fill=full if k < filled else "",
+                                    outline=full if k < filled else empty)
+
+        def show_menu(self, menu, seconds=None):
+            opened = not self.visible
+            self.chain.stop()
+            self.view = "menu"
+            h, W = MENU_PAGE_H, self.W
+            self._page(h, _round_rect(MENU_PLATE, 20, W - 2, h - 3, 14), lambda y: MENU_PLATE)
+            c = self.cv
+            room = 250 if menu["status"][3:4] else MENU_X1 - MENU_X0 - 60
+            pt = _size_for(menu["title"], room, (16, 15, 14, 13, 12, 11), "g")
+            title = _shorten(menu["title"], pt, "g", room)
+            c.create_text(MENU_X0, 42, anchor="w", text=title, fill=IVORY, font=("Georgia", pt, "bold"))
+            c.create_text(MENU_X1, 42, anchor="e", text=menu["version"], fill=BRASS, font=("Segoe UI", 8))
+            x = MENU_X1 - _needs(menu["version"], 8) - 20
+            for label, value in menu["status"][3:4]:
+                c.create_oval(x + 5, 40, x + 9, 44, fill=BRASS_DARK, outline=BRASS)
+                c.create_text(x, 42, anchor="e", text=value, fill=SEA_GREEN, font=("Segoe UI Semibold", 8))
+                x -= _needs(value, 8, "b") + 5
+                room = x - MENU_X0 - _needs(title, pt, "g") - 12
+                if room > 20:
+                    c.create_text(x, 42, anchor="e", text=_shorten(label, 8, "r", room), fill=DIM, font=("Segoe UI", 8))
+            self._lens(MENU_LENS, "sea", _starry_sea)
+            self._lens_ring(MENU_LENS)
+
+            # The rows share the same height on both pages, so the window never changes size
+            pitch = MENU_ROWS_H / float(max(1, len(menu["items"])))
+            for i, it in enumerate(menu["items"]):
+                y0 = MENU_TOP + i * pitch
+                y1 = y0 + pitch - 6
+                y = (y0 + y1) / 2.0
+                on = it["selected"]
+                self._button(MENU_X0, y0, MENU_X1, y1, on)
+                if on:
+                    self._cursor(MENU_X0 + 14, y)
+                x0, xk = MENU_X0 + 28, MENU_X1 - 122        # label from x0, key or gauge up to xk
+                room = xk - x0
+                if it["key"]:
+                    cap = _needs(it["key"], 8, "b") + 10
+                    c.create_polygon(_round_rect(xk - cap, y - 10, xk, y + 10, 4, 3), fill="" if on else PLATE,
+                                     outline=ENGRAVED if on else BRASS_DARK)
+                    c.create_text(xk - cap / 2.0, y, text=it["key"], fill=ENGRAVED if on else BRASS,
+                                  font=("Segoe UI Semibold", 8))
+                    room -= cap + 8
+                elif it["id"] == "history" and menu.get("history"):     # one small lens per place, as on that page
+                    self._gauge(xk - 90, xk, y, 3.5, menu["history"]["max"], menu["history"]["count"],
+                                ENGRAVED if on else SEA_GREEN, "#6d5220" if on else "#4a5f72")
+                    room -= 98
+                pt = _size_for(it["label"], room, (12, 11, 10, 9, 8))
+                c.create_text(x0, y, anchor="w", text=_shorten(it["label"], pt, "b", room),
+                              fill=ENGRAVED if on else IVORY, font=("Segoe UI Semibold", pt))
+                if it["value"]:
+                    vt = _size_for(it["value"], 106, (11, 10, 9, 8))
+                    c.create_text(MENU_X1 - 10, y, anchor="e", text=_shorten(it["value"], vt, "b", 106),
+                                  fill=ENGRAVED if on else SEA_GREEN, font=("Segoe UI Semibold", vt))
+
+            # The keys that have no row of their own
+            self._key_bar(menu["keys"], 274, MENU_PLATE + 14.0)
+            c.create_line(MENU_PLATE + 14, 291, W - 20, 291, fill=BRASS_DARK)
+            self._key_bar(menu["nav"], 309, MENU_PLATE + 14.0)
+            self._page_open(seconds, None, opened)
+
+        def _sort_symbol(self, sort, x, y, color):
+            """Rising bars, falling bars or a route through four points."""
+            c = self.cv
+            if sort == "route":
+                pts = ((-18, 6), (-6, -6), (6, 5), (18, -7))
+                c.create_line(*[v for dx, dy in pts for v in (x + dx, y + dy)], fill=color, width=2)
+                for dx, dy in pts:
+                    c.create_oval(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3, outline="", fill=color)
+                return
+            for k in range(4):
+                tall = 4 + 4 * (k if sort == "old" else 3 - k)
+                c.create_line(x - 12 + 8 * k, y + 8, x - 12 + 8 * k, y + 8 - tall, fill=color, width=5)
+
+        def _instruments(self, hist, accent):
+            """Right of the lens: title, fill level, length and the two actions."""
+            c = self.cv
+            x0, x1 = IX0, IX1
+            room = x1 - x0
+            title = tr("hist_title")
+            left = x0 - 34                              # the lens curves away up here
+            pt = _size_for(title, x1 - left, (16, 15, 14, 13), "g")
+            c.create_text(left, 49, anchor="w", text=_shorten(title, pt, "g", x1 - left), fill=accent,
+                          font=("Georgia", pt, "bold"))
+            text = tr("hist_count", n=hist["count"], max=hist["max"])
+            pt = _size_for(text, room, (10, 9, 8))
+            c.create_text(x0, 76, anchor="w", text=_shorten(text, pt, "b", room), fill=IVORY,
+                          font=("Segoe UI Semibold", pt))
+            self._gauge(x0, x1, 96, 6, hist["max"], hist["count"], SEA_GREEN, "#4a5f72")
+            if hist["length"] is not None:
+                text = tr("hist_length", d=int(round(hist["length"])))
+                pt = _size_for(text, room, (13, 12, 11, 10))
+                c.create_text(x0, 121, anchor="w", text=_shorten(text, pt, "b", room), fill=SEA_GREEN,
+                              font=("Bahnschrift", pt, "bold"))
+            else:
+                c.create_line(x0, 121, x0 + 24, 121, fill=BRASS_DARK, width=2)
+            for act in hist["actions"]:
+                if act["id"] == "sort":
+                    self._sort_box(act, hist)
+                else:
+                    self._clear_box(act)
+
+        def _sort_box(self, act, hist):
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, SORT_Y0, SORT_Y1
+            on = act["selected"]
+            c.create_polygon(_round_rect(x0, y0, x1, y1, 6), fill=NIGHT, outline=BRASS_LIGHT if on else TRACK,
+                             width=2 if on else 1)
+            c.create_polygon(_round_rect(x0, y0, x1, y0 + 26, 6), fill=BRASS if on else PLATE,
+                             outline=BRASS_LIGHT if on else TRACK)
+            if on:
+                self._cursor(x0 + 15, y0 + 13)
+            pt = _size_for(act["label"], x1 - x0 - 38, (11, 10, 9))
+            c.create_text(x0 + 28, y0 + 13, anchor="w", text=_shorten(act["label"], pt, "b", x1 - x0 - 38),
+                          fill=ENGRAVED if on else IVORY, font=("Segoe UI Semibold", pt))
+            value = act["value"] or hist["sort_label"]
+            room = x1 - x0 - 20
+            pt = _size_for(value, room, (14, 13, 12, 11, 10, 9), "g")
+            c.create_text(x0 + 10, y0 + 46, anchor="w", text=_shorten(value, pt, "g", room), fill=SEA_GREEN,
+                          font=("Georgia", pt, "bold"))
+            step = (x1 - x0 - 18 + 6) / 3.0
+            for k, sort in enumerate(("old", "new", "route")):
+                tx = x0 + 9 + k * step
+                active = sort == hist["sort"]
+                c.create_polygon(_round_rect(tx, y1 - 42, tx + step - 6, y1 - 9, 5, 3),
+                                 fill=SEA_GREEN if active else PLATE, outline=SEA_GREEN if active else TRACK)
+                self._sort_symbol(sort, tx + (step - 6) / 2.0, y1 - 25, NIGHT if active else DIM)
+
+        def _clear_box(self, act):
+            """At rest a quiet recess; the first question is amber, the second red with a row of iris blades."""
+            c = self.cv
+            x0, x1, y0, y1 = IX0, IX1, CLEAR_Y0, CLEAR_Y1
+            ask, on = act["confirm"], act["selected"]
+            mid = (x0 + x1) / 2.0
+            if not ask:
+                self._button(x0, y0, x1, y1, on)
+                if on:
+                    self._cursor(x0 + 15, (y0 + y1) / 2.0)
+                pt, lines = _fit_lines(act["label"], x1 - x0 - 38, (11, 10, 9, 8), "b", 2)
+                for k, line in enumerate(lines):
+                    y = (y0 + y1) / 2.0 + (k - (len(lines) - 1) / 2.0) * 18
+                    c.create_text(x0 + 28, y, anchor="w", text=line, fill=ENGRAVED if on else IVORY,
+                                  font=("Segoe UI Semibold", pt))
+                return
+            col = AMBER_TONE if ask == 1 else RED_TONE
+            c.create_polygon(_round_rect(x0, y0, x1, y1, 6), fill=col, outline=IVORY, width=2)
+            if ask == 2:
+                for k in range(12):
+                    x = x0 + 9 + k * 17
+                    c.create_polygon(x, y0 + 4, x + 14, y0 + 4, x + 9, y0 + 13, fill=NIGHT, outline="")
+            room = x1 - x0 - 16
+            pt, lines = _fit_lines(act["label"], room, (11, 10, 9, 8), "b", 2)
+            cut = act["label"].find("? ") + 1           # break after the question mark if both halves fit
+            if cut:
+                halves = [act["label"][:cut], act["label"][cut + 1:]]
+                fits = [p for p in (11, 10, 9, 8) if max(_needs(t, p, "b") for t in halves) <= room]
+                if fits and fits[0] >= pt:
+                    pt, lines = fits[0], halves
+            for k, line in enumerate(lines):
+                y = y0 + (30 if ask == 1 else 34) + (k - (len(lines) - 1) / 2.0) * 17
+                c.create_text(mid, y, text=line, fill=NIGHT, font=("Segoe UI Semibold", pt))
+            # three presses, the ones already made are filled
+            for k in range(3):
+                x = mid + (k - 1) * 24
+                c.create_oval(x - 5, y1 - 16, x + 5, y1 - 6, outline=NIGHT, width=2, fill=NIGHT if k < ask else col)
+
+        def _chart(self, entries):
+            """World map with the route in the lens, cut round: its corners hold no island."""
+            c = self.cv
+            lx, ly, rg = self._lens(HIST_LENS, "sea_large", None if entries else _starry_sea)
+            x0, y0 = lx - 13 * MC, ly - 13 * MC
+            self.map_box = (x0, y0, x0 + 26 * MC, y0 + 26 * MC)
+            if not entries:
+                return
+            c.create_oval(lx - rg, ly - rg, lx + rg, ly + rg, fill=MAP_BG, outline="")
+            half = 13.0 * MC
+            # open water outside the map: the four segments of the lens beyond its edges
+            for a0 in (0, 90, 180, 270):
+                th = math.degrees(math.acos(half / rg))
+                pts = [v for k in range(13) for v in _polar(lx, ly, rg, a0 - th + 2 * th * k / 12.0)]
+                c.create_polygon(*pts, fill=GLASS, outline="")
+            for strong in (False, True):
+                for k in range(27):
+                    edge = k in (0, 26)
+                    if (edge or k % 5 == 0) != strong:
+                        continue
+                    d = (k - 13.0) * MC
+                    s = min(half, math.sqrt(rg * rg - d * d))
+                    f = "#4a5f72" if edge else GRID_LINE5 if strong else GRID_LINE
+                    c.create_line(lx + d, ly - s, lx + d, ly + s, fill=f)
+                    c.create_line(lx - s, ly + d, lx + s, ly + d, fill=f)
+            spots = []
+            for i, e in enumerate(entries):
+                z = _cell(e["grid"])
+                if z:
+                    spots.append((x0 + (z[0] + 0.5) * MC, y0 + (z[1] + 0.5) * MC, i, e.get("sure", True)))
+            pts = [p[:2] for p in spots]
+            last = len(pts) - 1
+
+            def tone(i, low):                           # bright at the start, dimmer towards the end
+                return _mix(SEA_GREEN, _mix(MAP_BG, SEA_GREEN, low), i / float(max(1, last)))
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                c.create_line(p[0], p[1], q[0], q[1], fill=tone(i, 0.45), width=2)
+            for i, (p, q) in enumerate(zip(pts, pts[1:])):
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < 30:
+                    continue
+                ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+                ax, ay = p[0] + ux * (d * 0.5 + 4), p[1] + uy * (d * 0.5 + 4)
+                c.create_polygon(ax, ay, ax - 10 * ux - 5 * uy, ay - 10 * uy + 5 * ux, ax - 10 * ux + 5 * uy,
+                                 ay - 10 * uy - 5 * ux, fill=tone(i, 0.6), outline="")
+            ends = [i in (0, last) for i in range(len(pts))]
+            labels = [str(s[2] + 1) for s in spots]
+            fonts = [11 if e else 10 for e in ends]
+            sizes = [(_needs(t, f, "b") + 3, 18 if f == 11 else 16) for t, f in zip(labels, fonts)]
+            radii = [8 if e else 4.5 for e in ends]
+            where = _place_numbers(pts, sizes, radii, (lx, ly, rg - 4))
+            for (px, py), (x, y), r, (w, hh) in zip(pts, where, radii, sizes):
+                if math.hypot(x - px, y - py) > r + max(w, hh) / 2.0 + 6:
+                    c.create_line(px, py, x, y, fill=DIM)
+            for (x, y), (w, hh) in zip(where, sizes):
+                c.create_rectangle(x - w / 2.0, y - hh / 2.0, x + w / 2.0, y + hh / 2.0, outline="", fill=MAP_BG)
+            for i, (x, y) in enumerate(pts):
+                if i == 0:                              # the start is a small lens, the end a compass star
+                    c.create_oval(x - 8, y - 8, x + 8, y + 8, outline=BRASS_LIGHT, width=3, fill=GLASS)
+                    c.create_oval(x - 4, y - 4, x + 4, y + 4, outline="", fill=SEA_GREEN)
+                elif i == last:
+                    self._star(x, y, 10)
+                elif spots[i][3]:
+                    c.create_oval(x - 4.5, y - 4.5, x + 4.5, y + 4.5, outline="", fill=tone(i, 0.7))
+                else:
+                    c.create_oval(x - 4.5, y - 4.5, x + 4.5, y + 4.5, outline=AMBER_TONE, width=2, fill=MAP_BG)
+            for (x, y), t, f in zip(where, labels, fonts):
+                c.create_text(x, y, text=t, fill=IVORY, font=("Segoe UI Semibold", f))
+
+        def _star(self, x, y, r, color=BRASS_LIGHT):
+            pts = [v for k in range(8) for v in _polar(x, y, r * 0.38 if k % 2 else r, 45 * k)]
+            self.cv.create_polygon(*pts, fill=color, outline=RIM)
+
+        def _scale(self):
+            """Columns and rows engraved into the ring, above and left of their place on the chart."""
+            c = self.cv
+            lx, ly, ro, rw = HIST_LENS
+            rm = ro - rw / 2.0
+            for k in range(0, 26, 5):
+                d = (k - 12.5) * MC
+                away = math.sqrt(rm * rm - d * d)
+                c.create_text(lx + d, ly - away, text=chr(65 + k), fill=ENGRAVED, font=("Segoe UI Semibold", 8))
+                if k:                                   # 1 would meet the A
+                    c.create_text(lx - away, ly + d, text=str(k + 1), fill=ENGRAVED, font=("Segoe UI Semibold", 8))
+
+        def _log(self, entries, empty):
+            """Two even columns of up to five islands: name, then square, region and time."""
+            c = self.cv
+            W = self.W
+            n = len(entries)
+            rows = (n + 1) // 2
+            free, end = LOG_Y + rows * LOG_ROW, LOG_Y + 5 * LOG_ROW
+            if n and end - free >= 80:                  # an engraved dial below a short list instead of blank lines
+                r = min(end - free - 14, 150)
+                f = _mix(PLATE, BRASS, 0.3)
+                for q in (r, r * 0.9):
+                    c.create_arc(W / 2 - q, end - q, W / 2 + q, end + q, start=0, extent=180, style="arc", outline=f)
+                for k in range(1, 24):
+                    a = _polar(W / 2, end, r * (0.76 if k % 6 == 0 else 0.83), k * 7.5)
+                    b = _polar(W / 2, end, r * 0.9, k * 7.5)
+                    c.create_line(a[0], a[1], b[0], b[1], fill=f)
+                c.create_line(W / 2 - r, end, W / 2 + r, end, fill=f)
+                self._star(W / 2, end - r * 0.34, r * 0.26, f)
+            if not n:
+                head, sub = empty
+                pt = _size_for(head, W - 80, (20, 19, 18, 17, 16, 15, 14), "g")
+                c.create_text(W / 2, LOG_Y + 84, text=_shorten(head, pt, "g", W - 80), fill=BRASS_LIGHT,
+                              font=("Georgia", pt, "bold"))
+                sp = _size_for(sub, W - 60, (11, 10, 9), "r")
+                c.create_text(W / 2, LOG_Y + 120, text=_shorten(sub, sp, "r", W - 60), fill=IVORY, font=("Segoe UI", sp))
+                return
+            for i, e in enumerate(entries):
+                x = LOG_X + (LOG_W + 16) * (i // rows)
+                top = LOG_Y + (i % rows) * LOG_ROW
+                y = top + LOG_ROW / 2.0
+                sure = e.get("sure", True)
+                if i % rows:
+                    c.create_line(x, top, x + LOG_W, top, fill=TRACK)
+                start, finish = i == 0, i == n - 1 and n > 1
+                c.create_oval(x, y - 12, x + 24, y + 12, width=2, outline=BRASS_LIGHT if start or finish else BRASS_DARK,
+                              fill=SEA_GREEN if start else BRASS_LIGHT if finish else NIGHT)
+                c.create_text(x + 12, y, text=str(i + 1), fill=NIGHT if start or finish else IVORY,
+                              font=("Segoe UI Semibold", 9))
+                room = LOG_W - 33
+                pt = _size_for(e["name"], room, (11, 10, 9), "g")
+                c.create_text(x + 33, y - 9, anchor="w", text=_shorten(e["name"], pt, "g", room), fill=IVORY,
+                              font=("Georgia", pt, "bold"))
+                grid = e["grid"] + ("" if sure else " ?")
+                gw = _needs(grid, 11, "b")
+                c.create_text(x + 33, y + 11, anchor="w", text=grid, fill=SEA_GREEN if sure else AMBER_TONE,
+                              font=("Bahnschrift", 11, "bold"))
+                c.create_text(x + 33 + gw + 6, y + 11, anchor="w", text=_shorten(e["region"], 9, "r", room - gw - 50),
+                              fill=DIM, font=("Segoe UI", 9))
+                c.create_text(x + LOG_W, y + 11, anchor="e", text=e["time"], fill=BRASS, font=("Segoe UI", 9))
+
+        def show_history(self, entries, seconds=None, menu=None):
+            entries = list(entries)[:sma.HISTORY_MAX]
+            hist = (menu or {}).get("history") or {
+                "count": len(entries), "max": sma.HISTORY_MAX, "sort": None, "sort_label": "", "length": None,
+                "actions": [], "empty": ("", "")}
+            key = (hist["sort"], tuple(e["grid"] for e in entries))
+            opened = not self.visible
+            # moving between the two actions redraws the page without the entrance
+            entering = opened or self.view != "history" or key != self.route_key
+            self.chain.stop()
+            self.view = "history"
+            self.route_key = key
+            h, W = HIST_PAGE_H, self.W
+            ask = max([a["confirm"] for a in hist["actions"]] or [0])
+            upper = _round_rect(HIST_PX, HIST_PY, W - 2, HIST_LOW + 40, 14)
+            lower = _round_rect(6, HIST_LOW, W - 2, h - 3, 14)
+            # upper plate and lower plate as one outline; the corner between them lies behind the lens
+            outline = upper[:24] + [HIST_PX, HIST_LOW] + lower[12:]
+            self._page(h, outline, lambda y: 6 if y >= HIST_LOW + 14 else HIST_PX)
+            c = self.cv
+            self._chart(entries)
+            x, y, ro, rw = HIST_LENS
+            stages = self._positions(55.0, (x, y, ro - rw))
+            if entering:
+                self._set_blades(stages[0])
+            self._lens_ring(HIST_LENS)
+            self._scale()
+            self._instruments(hist, (IVORY, AMBER_TONE, RED_TONE)[ask])
+            self._log(entries, hist["empty"])
+            if menu:
+                c.create_line(20, h - 44, W - 20, h - 44, fill=(BRASS_DARK, AMBER_TONE, RED_TONE)[ask])
+                self._key_bar(menu["nav"], h - 25)
+
+            # Entrance: the iris opens over the finished picture
+            frame = None
+            if entering:
+                iris = self._iris_runner(stages, self.T_IRIS)
+
+                def frame(t):
+                    if iris(t):
+                        return True
+                    for b in self.blades:
+                        c.delete(b)
+                    self.blades = []
+                    return False
+            self._page_open(seconds, frame, opened)
 
     class Splash:
         sound = None
