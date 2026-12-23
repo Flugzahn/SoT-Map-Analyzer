@@ -19,6 +19,12 @@
 </p>
 
 <p align="center">
+  <img src="docs/demo.webp" alt="A treasure map is held up in Sea of Thieves and the overlay names Crook's Hollow at M-16, followed by the menu, the history page with its route, a quick run through the skins and the same result in the Cipher skin." width="720">
+  <br>
+  <sub><i>Real in-game footage.</i></sub>
+</p>
+
+<p align="center">
   <img src="docs/overlay.png" alt="Overlay in the default Sonar skin showing Plunder Valley, grid G-16, Ancient Isles, with a marker on the world map" width="560">
   <br>
   <sub>Rendered from the program's overlay code for a recognized map. Not an in-game screenshot; the font may differ from Windows.</sub>
@@ -287,15 +293,15 @@ You can check what you download yourself:
 
 - **The source code is in this repository.** The program inside the setup is built from it, so you can read
   what it does or scan it yourself.
-- **Each release lists the SHA256 checksum of the setup**, and a second one for the program the setup
-  installs (`%LOCALAPPDATA%\SoT-Map-Analyzer\SoT-Map-Analyzer.exe`). Compare them with `Get-FileHash`,
-  see [Check that your download is genuine](#check-that-your-download-is-genuine).
-- **VirusTotal:** if the release page has a VirusTotal section, it links the report for exactly that file.
-  You can also look up the checksum there or upload the file yourself. A few engines occasionally flag
-  unsigned programs built with PyInstaller by mistake.
+- **VirusTotal:** if the release page has a VirusTotal line, it links the report for exactly that setup
+  and the program it installs. You can also upload the file there yourself. A few engines occasionally
+  flag unsigned programs built with PyInstaller by mistake.
 - **Updates are checked before they run.** The tool only installs a new setup from this repository's
   releases after the download matches the checksum GitHub lists for it. It checks the file again right
   before it starts it. If anything does not match, nothing is installed.
+
+If you want to compare checksums, each release page lists them under **Checksums** at the very bottom.
+[Check that your download is genuine](#check-that-your-download-is-genuine) shows how.
 
 Windows SmartScreen warns about programs that are not signed with a code-signing certificate. The setup
 has no such certificate, so the warning appears even though the file is the one from the release.
@@ -356,14 +362,15 @@ If a scan is not clear, the overlay says so instead of guessing.
 
 <br>
 
-The release page lists the SHA256 of the setup, and a second line with the SHA256 of the program it
-installs. Open PowerShell in the folder you saved the setup to and compare the result with the first line:
+At the bottom of each release page, **Checksums** (click to open) lists the SHA256 of the setup and of the
+program it installs. Open PowerShell in the folder you saved the setup to and compare the result with the
+line for the setup:
 
 ```powershell
 Get-FileHash .\SoT-Map-Analyzer-Setup.exe -Algorithm SHA256
 ```
 
-After installing, you can check the program against the second line:
+After installing, you can check the program against its line:
 
 ```powershell
 Get-FileHash "$env:LOCALAPPDATA\SoT-Map-Analyzer\SoT-Map-Analyzer.exe" -Algorithm SHA256
